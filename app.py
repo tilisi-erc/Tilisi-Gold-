@@ -1,4 +1,6 @@
-# TILISI GOLD BI v15.3
+# TILISI GOLD BI v15.3 - GLASS FUTURISTIC - FIXED BOS + ALWAYS GATES + FREE TRIAL + FEED_DOWN UI
+# FIXES: No fake price, real DXY formula, real EMA/RSI, dynamic PDH/PDL,
+# stale-feed detection, frontend shows FEED_DOWN instead of fake live price
 import os, base64, requests, json, time, sqlite3, secrets, jwt
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -322,4 +324,208 @@ button:disabled{opacity:.35;cursor:not-allowed}input{width:100%;padding:12px;bor
 <div class="muted">XAUUSD • <span id="liveLabel">LIVE</span></div>
 <div class="price" id="goldPrice">--</div>
 <div class="muted" id="staleLine">Connecting…</div>
-<div class="row" style="margin-top:12px"><div><div class="mu
+<div class="row" style="margin-top:12px"><div><div class="muted">DXY</div><b id="dxyVal">—</b></div>
+<div><div class="muted">RSI</div><b id="rsiVal">—</b></div><div><div class="muted">ASIA</div><b id="asiaVal">—</b></div></div>
+</div>
+<div class="card"><div class="muted">SIGNAL</div><div class="big"><span id="signalVal" class="wait">WAIT</span> • <span id="confVal">0%</span></div>
+<div class="muted" id="engineNote">Waiting…</div><div class="small" id="invalidation">—</div></div>
+<div class="card"><b>BOS LEVELS</b><div class="row" style="margin-top:8px">
+<div><div class="muted">BUY &gt;</div><b class="buy" id="bosBuy">—</b></div><div><div class="muted">SELL &lt;</div><b class="sell" id="bosSell">—</b></div></div></div>
+<div class="card"><b>GATES — ALWAYS ON</b><div id="gates">Loading gates…</div></div>
+<div class="card"><b>LOGIN</b><input id="phone" placeholder="Phone 07... / 254..."><input id="pass" type="password" placeholder="Password">
+<div class="row"><button onclick="doLogin()" id="loginBtn" style="background:#ffd700">LOGIN</button>
+<button onclick="doRegister()" style="background:rgba(255,255,255,.12);color:#fff">REGISTER</button></div><div class="small" id="authMsg"></div></div>
+<div class="card"><b>PAY — TILL 6899566</b><div class="small">Free trial mode is ON. When you turn it off, pay then login again.</div></div>
+</div><script>
+let token = localStorage.getItem('tilisi_token')||'';
+function fmt(v){return (v===null||v===undefined||v==='')?'—':v}
+function money(v){return (v===null||v===undefined)?'--':'$'+Number(v).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}
+function staleText(s){if(s===null||s===undefined)return 'No live price yet';if(s<60)return 'Live • '+s+'s ago';return 'Last good '+Math.floor(s/60)+'m '+Math.floor(s%60)+'s ago — NOT LIVE';}
+async function refresh(){
+ try{
+  const headers = token?{Authorization:'Bearer '+token}:{};
+  const res = await fetch('/api/status',{headers});
+  const d = await res.json();
+  const isDown = d.engine_status==='FEED_DOWN';
+  document.getElementById('feedBanner').classList.toggle('show', isDown);
+  document.getElementById('priceCard').classList.toggle('feeddown', isDown);
+  document.getElementById('liveLabel').textContent = isDown?'NOT LIVE':'LIVE';
+  document.getElementById('liveLabel').style.color = isDown?'#ff5252':'#00e676';
+  document.getElementById('goldPrice').textContent = money(d.gold);
+  document.getElementById('staleLine').textContent = isDown?staleText(d.gold_stale_seconds):'Live price from feed';
+  document.getElementById('dxyVal').textContent = fmt(d.dxy);
+  document.getElementById('rsiVal').textContent = fmt(d.rsi);
+  const bl=d.bos_levels||{};
+  document.getElementById('asiaVal').textContent = (bl.high&&bl.low)?bl.low.toFixed(1)+' - '+bl.high.toFixed(1):'Forming…';
+  // Force WAIT on feed down, never trust a stale BUY/SELL
+  const sig = isDown?'WAIT':(d.signal||'WAIT');
+  const el=document.getElementById('signalVal'); el.textContent=sig; el.className = sig==='BUY'?'buy':sig==='SELL'?'sell':'wait';
+  document.getElementById('confVal').textContent = (isDown?0:(d.confidence||0))+'%';
+  document.getElementById('engineNote').textContent = d.engine_note||d.ai_analyst||'';
+  document.getElementById('invalidation').textContent = d.invalidation||'';
+  document.getElementById('bosBuy').textContent = bl.buy_trigger?money(bl.buy_trigger):'—';
+  document.getElementById('bosSell').textContent = bl.sell_trigger?money(bl.sell_trigger):'—';
+  document.getElementById('clock').textContent = d.timestamp||'';
+  const g=d.gates||{}; const keys=Object.keys(g);
+  document.getElementById('gates').innerHTML = keys.length?keys.map(k=>{
+    const gg=g[k]; const st=gg.buy_status||'WAIT';
+    return `<div class="gate"><span><b>${k}</b><br><span class="small">${gg.note||''}</span></span><span><span class="badge ${st==='PASS'?'PASS':st==='FAIL'?'FAIL':'WAITB'}>BUY ${gg.buy_status||'—'}</span> <span class="badge ${gg.sell_status==='PASS'?'PASS':gg.sell_status==='FAIL'?'FAIL':'WAITB'}>SELL ${gg.sell_status||'—'}</span></span></div>`;
+  }).join(''):'<div class="small">Gates unavailable — feed down. Check MT5.</div>';
+ }catch(e){ document.getElementById('engineNote').textContent='Cannot reach server. Check connection / Render.'; }
+}
+async function doLogin(){ const phone=document.getElementById('phone').value; const password=document.getElementById('pass').value;
+ const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,password})}); const d=await r.json();
+ if(d.token){token=d.token; localStorage.setItem('tilisi_token',token); document.getElementById('authMsg').textContent=d.message||'Logged in';} else document.getElementById('authMsg').textContent=d.error||'Login failed'; }
+async function doRegister(){ const phone=document.getElementById('phone').value; const password=document.getElementById('pass').value;
+ const r=await fetch('/api/auth/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone,password})}); const d=await r.json();
+ if(d.token){token=d.token; localStorage.setItem('tilisi_token',token); document.getElementById('authMsg').textContent='Registered';} else document.getElementById('authMsg').textContent=d.error||'Register failed'; }
+refresh(); setInterval(refresh,5000);
+</script></body></html>"""
+
+@app.route('/')
+def index():
+    return Response(INDEX_HTML, mimetype='text/html')
+
+@app.route('/health')
+def health():
+    return jsonify({"status": "ok", "till": TILL_NUMBER, "store": STORE_NUMBER, "version": "15.3 GLASS", "free_mode": FREE_TRIAL_MODE, "free_logins": FREE_LOGINS, "time": datetime.now(timezone.utc).isoformat(), "last_gold": last_gold, "last_dxy": last_dxy})
+
+@app.route('/api/status')
+def api_status(): return jsonify(v9_bos_engine())
+
+@app.route('/api/auth/register', methods=['POST'])
+def register():
+    data = request.get_json() or {}; phone = normalize_phone(data.get('phone','')); password = data.get('password'); email = data.get('email','')
+    if not phone or not password: return jsonify({"error":"phone and password required"}),400
+    conn = get_db()
+    try:
+        conn.execute("INSERT INTO users (phone,email,password,created_at,login_count) VALUES (?,?,?,?,?)",(phone,email,generate_password_hash(password),datetime.now().isoformat(),1))
+        conn.commit(); user = conn.execute("SELECT id FROM users WHERE phone=?",(phone,)).fetchone(); token = create_token(user['id'])
+        return jsonify({"message":"Registered - 3 free logins!","phone":phone,"token":token,"need_payment":False,"login_count":1,"free_mode":FREE_TRIAL_MODE,"free_logins":FREE_LOGINS})
+    except sqlite3.IntegrityError: return jsonify({"error":"Phone exists, login"}),400
+    finally: conn.close()
+
+@app.route('/api/auth/login', methods=['POST'])
+def login():
+    data = request.get_json() or {}; raw = normalize_phone(data.get('phone',''))
+    conn = get_db(); user = conn.execute("SELECT * FROM users WHERE phone=?",(raw,)).fetchone()
+    if not user or not check_password_hash(user['password'], data.get('password','')):
+        conn.close(); return jsonify({"error":"Invalid phone or password"}),401
+    new_count = (user['login_count'] or 0) + 1
+    conn.execute("UPDATE users SET login_count=? WHERE id=?",(new_count, user['id'])); conn.commit()
+    user = conn.execute("SELECT * FROM users WHERE phone=?",(raw,)).fetchone(); conn.close()
+    token = create_token(user['id']); active=False
+    if user['subscription_until']:
+        try: active = datetime.fromisoformat(user['subscription_until']) > datetime.now()
+        except Exception: pass
+    if not active and not FREE_TRIAL_MODE and new_count > FREE_LOGINS:
+        return jsonify({"token":token,"phone":user['phone'],"subscription_active":False,"need_payment":True,"login_count":new_count,"free_logins":FREE_LOGINS,"message":f"Free trials ended ({FREE_LOGINS}/{FREE_LOGINS}). Pay to continue.","free_mode":FREE_TRIAL_MODE}),402
+    msg = f"Login {new_count}/{FREE_LOGINS} free" if new_count <= FREE_LOGINS else "Free trial mode - Enjoy!"
+    return jsonify({"token":token,"phone":user['phone'],"subscription_active":active or FREE_TRIAL_MODE,"subscription_until":user['subscription_until'],"need_payment":False,"login_count":new_count,"free_logins":FREE_LOGINS,"message":msg,"free_mode":FREE_TRIAL_MODE})
+
+@app.route('/api/pay/stk', methods=['POST'])
+def stk_push():
+    data = request.get_json() or {}; phone = normalize_phone(data.get('phone',''))
+    try: amount = int(data.get('amount', 799))
+    except Exception: return jsonify({"error":"Invalid amount"}),400
+    if FREE_TRIAL_MODE: return jsonify({"success":False,"free_mode":True,"message":"FREE MODE ACTIVE - No STK needed. Set FREE_TRIAL_MODE=False to enable STK."})
+    try:
+        access_token = get_access_token(); timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        password = base64.b64encode(f"{SHORTCODE}{PASSKEY}{timestamp}".encode()).decode()
+        payload = {"BusinessShortCode": SHORTCODE, "Password": password, "Timestamp": timestamp, "TransactionType": "CustomerBuyGoodsOnline", "Amount": amount,
+            "PartyA": phone, "PartyB": TILL_NUMBER, "PhoneNumber": phone, "CallBackURL": CALLBACK_URL, "AccountReference": f"TILISI{amount}", "TransactionDesc": f"Tilisi {amount}"}
+        r = requests.post(f"{BASE_URL}/mpesa/stkpush/v1/processquery", json=payload, headers={"Authorization": f"Bearer {access_token}"}, timeout=20)
+        return jsonify({"daraja": r.json(), "status": r.status_code, "phone": phone, "amount": amount})
+    except Exception as e: return jsonify({"error": str(e)}), 500
+
+@app.route('/api/alerts', methods=['GET','POST'])
+@require_auth
+def alerts():
+    global price_alerts
+    if request.method == 'POST':
+        d = request.get_json() or {}
+        try: price = float(d.get('price',0))
+        except Exception: return jsonify({"error":"Invalid price"}),400
+        price_alerts.append({"user_id": request.user_id, "price": price, "created": datetime.now().isoformat()}); save_json(PRICE_ALERTS_FILE, price_alerts)
+        return jsonify({"ok": True, "alerts": price_alerts[-5:]})
+    return jsonify({"alerts": [a for a in price_alerts if a['user_id']==request.user_id]})
+
+@app.route('/api/c2b/register', methods=['GET','POST'])
+def c2b_register():
+    try:
+        token = get_access_token(); payload = {"ShortCode": STORE_NUMBER, "ResponseType": "Completed", "ConfirmationURL": C2B_CONFIRMATION_URL, "ValidationURL": C2B_VALIDATION_URL}
+        r = requests.post(f"{BASE_URL}/mpesa/c2b/v1/registerurl", json=payload, headers={"Authorization": f"Bearer {token}"}, timeout=20)
+        return jsonify({"sent": payload, "daraja": r.json(), "status": r.status_code})
+    except Exception as e: return jsonify({"error": str(e)}), 500
+
+@app.route('/api/c2b/validation', methods=['POST'])
+def c2b_validation(): return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"})
+
+@app.route('/api/c2b/confirmation', methods=['POST'])
+def c2b_confirmation():
+    data = request.get_json() or {}
+    try:
+        trans_id = data.get('TransID'); trans_amount = data.get('TransAmount'); phone = data.get('MSISDN')
+        if not trans_id or not phone: return jsonify({"ResultCode":0,"ResultDesc":"Accepted"})
+        amount = int(float(trans_amount or 0)); conn = get_db()
+        if conn.execute("SELECT * FROM payments WHERE mpesa_receipt=?", (trans_id,)).fetchone():
+            conn.close(); return jsonify({"ResultCode":0,"ResultDesc":"Already processed"})
+        user = conn.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone()
+        if not user:
+            conn.execute("INSERT INTO users (phone,password,created_at,login_count) VALUES (?,?,?,?)",(phone, generate_password_hash(phone[-4:]), datetime.now().isoformat(),0)); conn.commit()
+            user = conn.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone()
+        days = 30 if amount >= 1500 else 7
+        if amount < 100: days = 1
+        until = datetime.now() + timedelta(days=days)
+        conn.execute("INSERT INTO payments (user_id,phone,amount,mpesa_receipt,status,created_at) VALUES (?,?,?,?,?,?)",(user['id'], phone, amount, trans_id, 'COMPLETED', datetime.now().isoformat()))
+        conn.execute("UPDATE users SET subscription_until=?, is_active=1 WHERE id=?",(until.isoformat(), user['id'])); conn.commit(); conn.close()
+        subs_db[phone] = until.isoformat(); save_json(SUBS_FILE, subs_db); broadcast_notification(phone, amount, trans_id, days)
+    except Exception as e: print(f"C2B CONF ERROR {e}")
+    return jsonify({"ResultCode":0,"ResultDesc":"Accepted"})
+
+@app.route('/api/notifications/latest', methods=['GET'])
+def latest_notification():
+    phone = request.args.get('phone','')
+    if not phone: return jsonify({"active": FREE_TRIAL_MODE, "free_mode": FREE_TRIAL_MODE, "free_logins": FREE_LOGINS})
+    phone = normalize_phone(phone); conn = get_db(); user = conn.execute("SELECT * FROM users WHERE phone=?",(phone,)).fetchone(); conn.close()
+    if FREE_TRIAL_MODE: return jsonify({"active": True, "free_mode": True, "login_count": user['login_count'] if user else 0, "free_logins": FREE_LOGINS, "until": "FREE TRIAL"})
+    if not user: return jsonify({"active": False})
+    if (user['login_count'] or 0) <= FREE_LOGINS: return jsonify({"active": True, "free_trial": True, "login_count": user['login_count'], "free_logins": FREE_LOGINS, "until": user['subscription_until']})
+    active=False
+    if user['subscription_until']:
+        try: active = datetime.fromisoformat(user['subscription_until']) > datetime.now()
+        except Exception: pass
+    latest = [n for n in notif_db if n['phone'] == phone]; latest = latest[-1] if latest else None
+    return jsonify({"active": active, "until": user['subscription_until'], "phone": phone, "latest_notification": latest, "login_count": user['login_count'], "free_logins": FREE_LOGINS})
+
+@app.route('/api/my-subscription', methods=['GET'])
+@require_auth
+def my_sub():
+    conn = get_db(); user = conn.execute("SELECT * FROM users WHERE id=?",(request.user_id,)).fetchone(); conn.close()
+    if not user: return jsonify({"active":False}),404
+    lc = user['login_count'] or 0
+    if FREE_TRIAL_MODE: return jsonify({"active":True,"free_mode":True,"login_count":lc,"free_logins":FREE_LOGINS,"message":f"FREE TRIAL - Login {lc}/{FREE_LOGINS}"})
+    active=False
+    if lc <= FREE_LOGINS: active=True
+    elif user['subscription_until']:
+        try: active = datetime.fromisoformat(user['subscription_until']) > datetime.now()
+        except Exception: pass
+    return jsonify({"active":active,"until":user['subscription_until'],"phone":user['phone'],"login_count":lc,"free_logins":FREE_LOGINS})
+
+@app.route('/api/dashboard', methods=['GET'])
+@require_auth
+@require_subscription
+def dashboard(): return jsonify(v9_bos_engine())
+
+@app.route('/api/callback', methods=['POST'])
+def callback():
+    print(f"STK CALLBACK: {request.get_data()}"); return jsonify({"ResultCode":0,"ResultDesc":"Accepted"})
+
+@app.route('/api/fcm/register', methods=['POST'])
+def api_fcm_reg():
+    global fcm_tokens; token=(request.json or {}).get('token')
+    if token and token not in fcm_tokens:fcm_tokens.append(token); save_json(FCM_FILE, fcm_tokens)
+    return jsonify({"ok":True})
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 10000)))
