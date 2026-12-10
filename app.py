@@ -1,6 +1,4 @@
-# TILISI GOLD BI v15.3 - GLASS FUTURISTIC - FIXED BOS + ALWAYS GATES + FREE TRIAL + FEED_DOWN UI
-# FIXES: No fake price, real DXY formula, real EMA/RSI, dynamic PDH/PDL,
-# stale-feed detection, frontend shows FEED_DOWN instead of fake live price
+# TILISI GOLD BI v15.3
 import os, base64, requests, json, time, sqlite3, secrets, jwt
 from datetime import datetime, timedelta, timezone
 from functools import wraps
