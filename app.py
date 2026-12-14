@@ -1,8 +1,9 @@
-# TILISI GOLD BI v15.6 - RENDER-PROOF - TILISI COLORS KEPT
+# TILISI GOLD BI v15.7 - RENDER-PROOF - TILISI COLORS KEPT
 # FIXES: 1) Render sleep wipes memory -> state saved to JSON file every tick
 # 2) Render shared IP blocked -> User-Agent + 5 sources + retry
 # 3) Multi-worker breaks in-memory -> FORCE 1 worker (see Procfile note at bottom)
 # 4) Login = door, dashboard = inside  5) ntfy real alerts  6) BUY/WAIT/SELL -> MT5 or Store
+# v15.7: 24h BOS all sessions + Speedometer gauge + Explanations removed + goldapi.io primary
 # Colors: bg #05070f, gold #ffd700, glass cards, BUY #00e676, SELL #ff5252, WAIT #ffc107
 import os, base64, requests, json, time, sqlite3, secrets, jwt, threading, atexit
 from datetime import datetime, timedelta, timezone
@@ -17,7 +18,7 @@ load_dotenv()
 app = Flask(__name__)
 CORS(app)
 app.config['SECRET_KEY'] = os.getenv("JWT_SECRET", secrets.token_hex(32))
-print("=== TILISI v15.6 RENDER-PROOF LOADED ===")
+print("=== TILISI v15.7 RENDER-PROOF LOADED ===")
 
 FREE_TRIAL_MODE = True
 FREE_LOGINS = 3
@@ -35,7 +36,6 @@ C2B_VALIDATION_URL = f"{CALLBACK_BASE}/api/c2b/validation"
 GOLDAPI_KEY = os.getenv("GOLDAPI_KEY", "")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
 
-# Render free has no persistent disk by default - if you add a Disk, set DATA_DIR=/data
 DATA_DIR = os.getenv("DATA_DIR", ".")
 def _p(name): return os.path.join(DATA_DIR, name)
 ALERTS_FILE = _p("tilisi_alerts.json"); FCM_FILE = _p("tilisi_fcm.json"); SUBS_FILE = _p("subs.json")
@@ -43,7 +43,7 @@ NOTIF_FILE = _p("notifications.json"); PRICE_ALERTS_FILE = _p("price_alerts.json
 LEVELS_FILE = _p("tilisi_levels.json"); STATE_FILE = _p("tilisi_state.json")
 DB_FILE = _p("tilisi.db")
 
-UA = {"User-Agent": "Mozilla/5.0 (Tilisi-Gold-BI/15.6)"}
+UA = {"User-Agent": "Mozilla/5.0 (Tilisi-Gold-BI/15.7)"}
 
 def _load_json(path, default):
     try:
@@ -57,9 +57,15 @@ subs_db = _load_json(SUBS_FILE, []); notif_db = _load_json(NOTIF_FILE, [])
 price_alerts = _load_json(PRICE_ALERTS_FILE, []); levels_store = _load_json(LEVELS_FILE, {})
 _state = _load_json(STATE_FILE, {})
 
-# --- State restored from file, NOT lost on Render sleep ---
 price_history = deque(_state.get("price_history", []), maxlen=500)
 asia_data = _state.get("asia_data") or {"date": "", "high": None, "low": None}
+# 24h sessions - each session keeps its own range
+sessions_data = _state.get("sessions_data") or {
+    "sydney": {"date": "", "high": None, "low": None},
+    "asia": {"date": "", "high": None, "low": None},
+    "london": {"date": "", "high": None, "low": None},
+    "ny": {"date": "", "high": None, "low": None},
+}
 prev_day = levels_store.get("prev_day") or {"date": "", "high": None, "low": None}
 curr_day = levels_store.get("curr_day") or {"date": "", "high": None, "low": None}
 last_gold = _state.get("last_gold") or {"price": None, "at": 0, "source": None}
@@ -74,10 +80,9 @@ def save_json(path, data):
     except Exception: pass
 def save_levels(): save_json(LEVELS_FILE, {"prev_day": prev_day, "curr_day": curr_day})
 def save_state():
-    # Called every engine tick - survives Render sleep / restart
     with _state_lock:
         save_json(STATE_FILE, {"price_history": list(price_history), "asia_data": asia_data,
-            "last_gold": last_gold, "last_dxy": last_dxy})
+            "sessions_data": sessions_data, "last_gold": last_gold, "last_dxy": last_dxy})
 atexit.register(save_state)
 
 def init_db():
@@ -108,9 +113,9 @@ def send_push(title, msg):
         return True
     except Exception as e: print(f"NTFY FAIL {e}"); return False
 
-# ============ GOLD - 5 SOURCES, UA HEADER, RETRY ============
+# ============ GOLD - goldapi.io PRIMARY, others fallback, NEVER invent price ============
 def _try(name, fn):
-    for attempt in range(2):  # Render IP sometimes needs 1 retry
+    for attempt in range(2):
         try:
             p = fn()
             if p and 1000 < p < 10000: feed_status[name] = f"OK {p:.2f}"; return p
@@ -122,6 +127,11 @@ def _try(name, fn):
 def _save_gold(p, src):
     last_gold["price"] = p; last_gold["at"] = time.time(); last_gold["source"] = src; return p
 def get_gold_price():
+    # 1) goldapi.io FIRST if key exists - as requested
+    if GOLDAPI_KEY:
+        p = _try("goldapi.io", lambda: float(requests.get('https://www.goldapi.io/api/XAU/USD', timeout=6, headers={"x-access-token": GOLDAPI_KEY, **UA}).json().get("price") or 0))
+        if p: return _save_gold(p, "goldapi.io")
+    # 2) Fallbacks only if goldapi.io fails
     p = _try("gold-api", lambda: float(requests.get('https://api.gold-api.com/price/XAU', timeout=6, headers=UA).json().get("price") or 0))
     if p: return _save_gold(p, "gold-api")
     def _gpo():
@@ -135,9 +145,6 @@ def get_gold_price():
         return float(d.get("gold") or 0)
     p = _try("metals.live", _ml)
     if p: return _save_gold(p, "metals.live")
-    if GOLDAPI_KEY:
-        p = _try("goldapi.io", lambda: float(requests.get('https://www.goldapi.io/api/XAU/USD', timeout=6, headers={"x-access-token": GOLDAPI_KEY, **UA}).json().get("price") or 0))
-        if p: return _save_gold(p, "goldapi.io")
     p = _try("binance-PAXG", lambda: float(requests.get('https://api.binance.com/api/v3/ticker/price?symbol=PAXGUSDT', timeout=6, headers=UA).json().get("price") or 0))
     if p: return _save_gold(p, "binance-PAXG*")
     return None
@@ -174,6 +181,49 @@ def update_day_levels(price):
         else: curr_day["high"]=max(curr_day["high"],price); curr_day["low"]=min(curr_day["low"],price)
         save_levels()
     return prev_day
+
+# --- 24h SESSIONS (EAT) ---
+def session_for_eat_hour(h):
+    if 1 <= h < 10: return "sydney"
+    if 3 <= h < 12: return "asia"
+    if 10 <= h < 19: return "london"
+    if 15 <= h < 24 or h == 0: return "ny"
+    return "asia"
+def session_label(name, h):
+    return {"sydney": f"Sydney {h}:00", "asia": f"Asia {h}:00", "london": f"London {h}:00", "ny": f"NY {h}:00"}.get(name, f"{name} {h}:00")
+def update_session_ranges(price, eat_hour):
+    global asia_data, sessions_data
+    today=datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # Update every session that is active at this hour (overlaps allowed)
+    active = []
+    if 1 <= eat_hour <= 9: active.append("sydney")
+    if 3 <= eat_hour <= 11: active.append("asia")
+    if 10 <= eat_hour <= 18: active.append("london")
+    if eat_hour >= 15 or eat_hour == 0: active.append("ny")
+    if not active: active = ["asia"]
+    for s in active:
+        d = sessions_data.get(s) or {"date": "", "high": None, "low": None}
+        if d["date"] != today: d = {"date": today, "high": price, "low": price}
+        elif d["high"] is None: d = {"date": today, "high": price, "low": price}
+        else: d["high"] = max(d["high"], price); d["low"] = min(d["low"], price)
+        sessions_data[s] = d
+        if s == "asia": asia_data = d
+    save_state()
+    return sessions_data
+def get_prev_session_range(eat_hour):
+    # Use the most recently completed session with a range
+    order = ["sydney", "asia", "london", "ny"]
+    cur = session_for_eat_hour(eat_hour)
+    # Try previous sessions in reverse order, then current if it has range
+    idx = order.index(cur) if cur in order else 1
+    for i in range(4):
+        s = order[(idx - 1 - i) % 4]
+        d = sessions_data.get(s) or {}
+        if d.get("high") is not None and d.get("low") is not None:
+            return s, d["high"], d["low"]
+    # Fallback to current
+    d = sessions_data.get(cur) or {}
+    return cur, d.get("high"), d.get("low")
 def update_asia_range(price):
     eat_hour=(datetime.now(timezone.utc).hour+3)%24; today=datetime.now(timezone.utc).strftime("%Y-%m-%d")
     global asia_data
@@ -183,8 +233,9 @@ def update_asia_range(price):
         else: asia_data["high"]=max(asia_data["high"],price); asia_data["low"]=min(asia_data["low"],price)
     save_state()
     return asia_data["high"], asia_data["low"]
+
 def _feed_down_response(reason):
-    return {"engine_status":"FEED_DOWN","engine_note":reason,"signal":"WAIT","confidence":0,"bos_up":False,
+    return {"engine_status":"FEED_DOWN","engine_note":reason,"signal":"WAIT","confidence":0,"bos_up":False,"gauge_score":0,
         "gold":last_gold["price"],"gold_source":last_gold["source"],"gold_stale_seconds":int(time.time()-last_gold["at"]) if last_gold["at"] else None,
         "dxy":last_dxy["value"],"rsi":None,"regime":"FEED_DOWN","gates":{},"score_buy":0,"score_sell":0,"notify_stage":"FEED_DOWN",
         "timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {(datetime.now(timezone.utc).hour+3)%24}:00 EAT",
@@ -196,11 +247,13 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
     if dxy_val is None: dxy_val=get_dxy()
     price_history.append(float(gold_price)); prices=list(price_history); save_state()
     eat_hour=(datetime.now(timezone.utc).hour+3)%24
-    asia_high,asia_low=update_asia_range(gold_price); pd=update_day_levels(gold_price); pdh=pd.get("high"); pdl=pd.get("low")
-    if asia_high is None or asia_low is None:
-        return {"engine_status":"SCANNING","engine_note":"Asia range not formed yet","bos_levels":{"high":None,"low":None,"buy_trigger":None,"sell_trigger":None},
-            "signal":"WAIT","confidence":0,"bos_up":False,"gold":round(gold_price,2),"gold_source":last_gold["source"],"dxy":round(dxy_val,2) if dxy_val else None,"rsi":None,"regime":"SCANNING","gates":{},"score_buy":0,"score_sell":0,"notify_stage":"SCANNING","timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT","ai_analyst":"Waiting for Asia range","invalidation":"No BOS yet","feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)}
-    BOS_BUFFER=5.0; bos_buy_level=asia_high+BOS_BUFFER; bos_sell_level=asia_low-BOS_BUFFER
+    update_session_ranges(gold_price, eat_hour)
+    sess_name, range_high, range_low = get_prev_session_range(eat_hour)
+    pd=update_day_levels(gold_price); pdh=pd.get("high"); pdl=pd.get("low")
+    if range_high is None or range_low is None:
+        return {"engine_status":"SCANNING","engine_note":"Session range forming","bos_levels":{"high":None,"low":None,"buy_trigger":None,"sell_trigger":None},
+            "signal":"WAIT","confidence":0,"bos_up":False,"gauge_score":0,"gold":round(gold_price,2),"gold_source":last_gold["source"],"dxy":round(dxy_val,2) if dxy_val else None,"rsi":None,"regime":"SCANNING","gates":{},"score_buy":0,"score_sell":0,"notify_stage":"SCANNING","timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT","ai_analyst":"Waiting for session range","invalidation":"No BOS yet","feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
+    BOS_BUFFER=5.0; bos_buy_level=range_high+BOS_BUFFER; bos_sell_level=range_low-BOS_BUFFER
     gates={}
     if dxy_val is None: g1_buy,g1_sell,g1_note="WAIT","WAIT","DXY feed down"
     elif dxy_val<99.8: g1_buy,g1_sell,g1_note="PASS","FAIL",f"DXY {dxy_val:.2f}"
@@ -213,10 +266,9 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
     elif gold_price<ema50<ema200: g2_buy,g2_sell,tn="FAIL","PASS",f"DOWN EMA50 {ema50:.0f} < EMA200 {ema200:.0f}"
     else: g2_buy,g2_sell,tn="WAIT","WAIT",f"RANGING EMA50 {ema50:.0f} EMA200 {ema200:.0f}"
     gates['G2_TREND']={"buy_status":g2_buy,"sell_status":g2_sell,"weight":0.25,"note":tn}
-    if 10<=eat_hour<=13: sess,g3b,g3s=f"London {eat_hour}:00","PASS","PASS"
-    elif 15<=eat_hour<=18: sess,g3b,g3s=f"NY {eat_hour}:00","PASS","PASS"
-    else: sess,g3b,g3s=f"Asia/Off {eat_hour}:00","WAIT","WAIT"
-    gates['G3_SESSION']={"buy_status":g3b,"sell_status":g3s,"weight":0.10,"note":sess}
+    # G3 - 24h: all sessions PASS now
+    sess = session_label(session_for_eat_hour(eat_hour), eat_hour)
+    gates['G3_SESSION']={"buy_status":"PASS","sell_status":"PASS","weight":0.10,"note":sess}
     if pdl is None or pdh is None: g4b,g4s,liq="WAIT","WAIT","No prev day yet"
     elif gold_price<pdl+8: g4b,g4s,liq="PASS","WAIT",f"Near PDL {pdl:.0f}"
     elif gold_price>pdh-8: g4b,g4s,liq="WAIT","PASS",f"Near PDH {pdh:.0f}"
@@ -236,11 +288,13 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
     else: g7b,g7s,rsi_note="WAIT","WAIT",f"RSI {rsi:.0f}"
     gates['G7_RSI']={"buy_status":g7b,"sell_status":g7s,"weight":0.05,"note":rsi_note}
     score_buy=sum(g['weight'] for g in gates.values() if g['buy_status']=="PASS"); score_sell=sum(g['weight'] for g in gates.values() if g['sell_status']=="PASS")
+    # Speedometer: -100 SELL to +100 BUY
+    gauge_score = int(round((score_buy - score_sell) * 100))
     bos_type=None
     if gold_price>bos_buy_level: bos_type="BUY"
     elif gold_price<bos_sell_level: bos_type="SELL"
     if not bos_type:
-        return {"engine_status":"SCANNING","engine_note":f"Asia {asia_low:.1f}-{asia_high:.1f} Waiting BOS","bos_levels":{"high":round(asia_high,2),"low":round(asia_low,2),"buy_trigger":round(bos_buy_level,2),"sell_trigger":round(bos_sell_level,2)},"signal":"WAIT","confidence":int(max(score_buy,score_sell)*100),"bos_up":False,"gold":round(gold_price,2),"gold_source":last_gold["source"],"dxy":round(dxy_val,2) if dxy_val else None,"rsi":round(rsi,1) if rsi else None,"regime":"SCANNING","gates":gates,"score_buy":round(score_buy,2),"score_sell":round(score_sell,2),"notify_stage":"SCANNING","timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT","ai_analyst":f"IDLE ${asia_low:.0f}-${asia_high:.0f} Bull {int(score_buy*100)}% Bear {int(score_sell*100)}%","invalidation":f"BUY <{bos_sell_level:.0f} | SELL >{bos_buy_level:.0f}","feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)}
+        return {"engine_status":"SCANNING","engine_note":f"{sess_name.upper()} {range_low:.1f}-{range_high:.1f} Waiting BOS","bos_levels":{"high":round(range_high,2),"low":round(range_low,2),"buy_trigger":round(bos_buy_level,2),"sell_trigger":round(bos_sell_level,2)},"signal":"WAIT","confidence":int(max(score_buy,score_sell)*100),"bos_up":False,"gauge_score":gauge_score,"gold":round(gold_price,2),"gold_source":last_gold["source"],"dxy":round(dxy_val,2) if dxy_val else None,"rsi":round(rsi,1) if rsi else None,"regime":"SCANNING","gates":gates,"score_buy":round(score_buy,2),"score_sell":round(score_sell,2),"notify_stage":"SCANNING","timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT","ai_analyst":f"IDLE ${range_low:.0f}-${range_high:.0f} Bull {int(score_buy*100)}% Bear {int(score_sell*100)}%","invalidation":f"BUY <{bos_sell_level:.0f} | SELL >{bos_buy_level:.0f}","feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
     if is_news: signal,conf,stage="WAIT",0,"BLOCKED_NEWS"
     elif bos_type=="BUY":
         if score_buy>=0.70: signal,conf,stage="BUY",int(score_buy*100),"CONFIRMED"
@@ -250,7 +304,7 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
         if score_sell>=0.70: signal,conf,stage="SELL",int(score_sell*100),"CONFIRMED"
         elif score_sell>=0.40: signal,conf,stage="WAIT",int(score_sell*100),"WEAK_BOS"
         else: signal,conf,stage="WAIT",int(score_sell*100),"BOS_UP"
-    return {"engine_status":f"BOS {bos_type} ACTIVE","engine_note":f"BOS {bos_type} {gold_price:.1f}","bos_levels":{"high":round(asia_high,2),"low":round(asia_low,2),"buy_trigger":round(bos_buy_level,2),"sell_trigger":round(bos_sell_level,2)},"bos_type":bos_type,"bos_up":True,"signal":signal,"confidence":conf,"gold":round(gold_price,2),"gold_source":last_gold["source"],"dxy":round(dxy_val,2) if dxy_val else None,"rsi":round(rsi,1) if rsi else None,"regime":"TRENDING" if g2_buy=="PASS" or gates['G2_TREND']['sell_status']=="PASS" else "RANGING","notify_stage":stage,"score_buy":round(score_buy,2),"score_sell":round(score_sell,2),"gates":gates,"timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT","ai_analyst":f"ENGINE {bos_type} Bull {int(score_buy*100)}% Bear {int(score_sell*100)}%","invalidation":f"BUY <{bos_sell_level:.0f} | SELL >{bos_buy_level:.0f}","feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)}
+    return {"engine_status":f"BOS {bos_type} ACTIVE","engine_note":f"BOS {bos_type} {gold_price:.1f}","bos_levels":{"high":round(range_high,2),"low":round(range_low,2),"buy_trigger":round(bos_buy_level,2),"sell_trigger":round(bos_sell_level,2)},"bos_type":bos_type,"bos_up":True,"signal":signal,"confidence":conf,"gauge_score":gauge_score,"gold":round(gold_price,2),"gold_source":last_gold["source"],"dxy":round(dxy_val,2) if dxy_val else None,"rsi":round(rsi,1) if rsi else None,"regime":"TRENDING" if g2_buy=="PASS" or gates['G2_TREND']['sell_status']=="PASS" else "RANGING","notify_stage":stage,"score_buy":round(score_buy,2),"score_sell":round(score_sell,2),"gates":gates,"timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT","ai_analyst":f"ENGINE {bos_type} Bull {int(score_buy*100)}% Bear {int(score_sell*100)}%","invalidation":f"BUY <{bos_sell_level:.0f} | SELL >{bos_buy_level:.0f}","feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
 
 def alert_loop():
     sent=set()
@@ -328,26 +382,28 @@ DASH_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="vie
 button{padding:12px;border:0;border-radius:14px;font-weight:900;cursor:pointer}.small{font-size:12px;color:#9aa7c7}
 .btn-buy{background:#00e676;color:#000;flex:1}.btn-wait{background:#ffc107;color:#000;flex:1}.btn-sell{background:#ff5252;color:#fff;flex:1}
 .btn-gold{background:#ffd700;color:#000;width:100%}.btn-ghost{background:rgba(255,255,255,.12);color:#fff;width:100%}
+/* SPEEDOMETER - same TILISI colors */
+.gauge-wrap{text-align:center;margin:6px 0 2px}.gauge{width:260px;height:150px;margin:0 auto;position:relative}.gauge svg{width:100%;height:100%;overflow:visible}.needle{transform-origin:130px 130px;transition:transform .6s ease}.gauge-labels{display:flex;justify-content:space-between;font-size:12px;font-weight:900;margin-top:-8px}.gauge-value{font-size:13px;color:#9aa7c7}
 </style></head><body><div class="wrap"><div class="brand"><b>✦ TILISI <span class="gold">GOLD BI</span></b><span><span class="pill" id="clock">--</span> <button onclick="logout()" style="background:rgba(255,255,255,.12);color:#fff">Logout</button></span></div>
 <div class="banner" id="feedBanner">⚠️ FEED DOWN — CHECK MT5<br><span style="font-weight:400;font-size:12px">Last good price below is NOT live.</span></div>
 <div class="card" id="priceCard"><div class="muted">XAUUSD • <span id="liveLabel">LIVE</span> • <span id="srcLabel"></span></div><div class="price" id="goldPrice">--</div><div class="muted" id="staleLine">Connecting…</div>
-<div class="row" style="margin-top:12px"><div><div class="muted">DXY</div><b id="dxyVal">—</b></div><div><div class="muted">RSI</div><b id="rsiVal">—</b></div><div><div class="muted">ASIA</div><b id="asiaVal">—</b></div></div></div>
+<div class="row" style="margin-top:12px"><div><div class="muted">DXY</div><b id="dxyVal">—</b></div><div><div class="muted">RSI</div><b id="rsiVal">—</b></div><div><div class="muted">SESSION</div><b id="asiaVal">—</b></div></div></div>
 <div class="card"><div class="muted">SIGNAL</div><div class="big"><span id="signalVal" class="wait">WAIT</span> • <span id="confVal">0%</span></div><div class="muted" id="engineNote">Waiting…</div><div class="small" id="invalidation">—</div>
+<div class="gauge-wrap"><div class="gauge"><svg viewBox="0 0 260 150"><path d="M 20 130 A 110 110 0 0 1 240 130" fill="none" stroke="#222a3a" stroke-width="18" stroke-linecap="round"/><path d="M 20 130 A 110 110 0 0 1 95 30" fill="none" stroke="#ff5252" stroke-width="18" stroke-linecap="round"/><path d="M 95 30 A 110 110 0 0 1 165 30" fill="none" stroke="#ffc107" stroke-width="18"/><path d="M 165 30 A 110 110 0 0 1 240 130" fill="none" stroke="#00e676" stroke-width="18" stroke-linecap="round"/><g id="needle" class="needle"><line x1="130" y1="130" x2="130" y2="42" stroke="#fff" stroke-width="4" stroke-linecap="round"/><circle cx="130" cy="130" r="10" fill="#ffd700"/><circle cx="130" cy="130" r="4" fill="#05070f"/></g></svg></div><div class="gauge-labels"><span class="sell">SELL</span><span class="wait">WAIT</span><span class="buy">BUY</span></div><div class="gauge-value" id="gaugeVal">Score 0</div></div>
 <div class="row" style="margin-top:14px">
 <button class="btn-buy" onclick="openMT5('BUY')">BUY ↗ MT5</button>
 <button class="btn-wait" onclick="openMT5('WAIT')">WAIT ⏸ MT5</button>
 <button class="btn-sell" onclick="openMT5('SELL')">SELL ↘ MT5</button>
 </div>
-<div class="small" style="margin-top:8px;text-align:center">Tap → copies levels → opens MT5, or App Store / Play Store if not installed.</div>
 </div>
 <div class="card"><b>BOS LEVELS</b><div class="row" style="margin-top:8px"><div><div class="muted">BUY &gt;</div><b class="buy" id="bosBuy">—</b></div><div><div class="muted">SELL &lt;</div><b class="sell" id="bosSell">—</b></div></div></div>
 <div class="card"><b>GATES</b><div id="gates">Loading…</div></div>
 <div class="card"><b>🔔 NOTIFICATIONS — ntfy</b><div class="small" id="ntfyState">Checking…</div>
 <div class="row" style="margin-top:10px"><button class="btn-gold" onclick="testPush()">🔔 Test ntfy Notification</button></div>
 <div class="row" style="margin-top:8px"><button class="btn-ghost" onclick="setAlert()">+ Set Price Alert at Current Price</button></div>
-<div class="small" style="margin-top:8px">1. ntfy app → Subscribe to your topic<br>2. Set NTFY_TOPIC in Render → you get BOS + price alerts even with app closed.</div></div>
+</div>
 <div class="card"><b>FEED HEALTH</b><div class="small" id="feeds">—</div><button onclick="refresh()" style="background:#ffd700;color:#000;margin-top:8px;width:100%">↻ Refresh now</button></div>
-<div class="small" style="text-align:center">You are inside. No login here — logout goes back to the door.</div></div>
+</div>
 <script>
 function logout(){localStorage.removeItem('tilisi_token');location.href='/';}
 const token=localStorage.getItem('tilisi_token'); if(!token) location.href='/';
@@ -377,6 +433,12 @@ async function setAlert(){
   const r=await fetch('/api/alerts',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({price:p})});
   const d=await r.json(); alert(d.ok?`Alert set at $${p} - ntfy will fire when price hits it`:'Failed');
 }
+function setGauge(score){
+  const s=Math.max(-100,Math.min(100,score||0));
+  const angle=s*0.9; // -100 -> -90deg SELL, 0 -> 0 WAIT, +100 -> +90 BUY
+  const n=document.getElementById('needle'); if(n) n.style.transform=`rotate(${angle}deg)`;
+  const gv=document.getElementById('gaugeVal'); if(gv) gv.textContent='Score '+s+(s<=-30?' • SELL':s>=30?' • BUY':' • WAIT');
+}
 async function refresh(){try{
  const res=await fetch('/api/dashboard',{headers:{Authorization:'Bearer '+token}}); if(res.status===401){logout();return;}
  const d=await res.json(); lastData=d; const isDown=d.engine_status==='FEED_DOWN';
@@ -390,6 +452,7 @@ async function refresh(){try{
  document.getElementById('confVal').textContent=(isDown?0:(d.confidence||0))+'%'; document.getElementById('engineNote').textContent=d.engine_note||d.ai_analyst||'';
  document.getElementById('invalidation').textContent=d.invalidation||''; document.getElementById('bosBuy').textContent=bl.buy_trigger?money(bl.buy_trigger):'—'; document.getElementById('bosSell').textContent=bl.sell_trigger?money(bl.sell_trigger):'—';
  document.getElementById('clock').textContent=d.timestamp||'';
+ setGauge(isDown?0:(d.gauge_score||0));
  document.getElementById('ntfyState').innerHTML = d.ntfy_configured ? '✅ ntfy configured — BOS + price alerts will fire' : '⚠️ NTFY_TOPIC not set in Render → set it to get notifications';
  document.getElementById('feeds').innerHTML=d.feed_status?Object.entries(d.feed_status).map(([k,v])=>k+': '+v).join('<br>'):'—';
  const g=d.gates||{}; document.getElementById('gates').innerHTML=Object.keys(g).length?Object.keys(g).map(k=>{const gg=g[k];return `<div class="gate"><span><b>${k}</b><br><span class="small">${gg.note||''}</span></span><span><span class="badge ${gg.buy_status==='PASS'?'PASS':gg.buy_status==='FAIL'?'FAIL':'WAITB'}>BUY ${gg.buy_status}</span> <span class="badge ${gg.sell_status==='PASS'?'PASS':gg.sell_status==='FAIL'?'FAIL':'WAITB'}>SELL ${gg.sell_status}</span></span></div>`}).join(''):'Gates unavailable — feed down.';
@@ -402,7 +465,7 @@ def index(): return Response(LOGIN_HTML, mimetype='text/html')
 @app.route('/dashboard')
 def dashboard_page(): return Response(DASH_HTML, mimetype='text/html')
 @app.route('/health')
-def health(): return jsonify({"status":"ok","version":"15.6 RENDER-PROOF","till":TILL_NUMBER,"time":datetime.now(timezone.utc).isoformat(),"last_gold":last_gold,"feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"data_dir":DATA_DIR})
+def health(): return jsonify({"status":"ok","version":"15.7 RENDER-PROOF","till":TILL_NUMBER,"time":datetime.now(timezone.utc).isoformat(),"last_gold":last_gold,"feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"data_dir":DATA_DIR})
 @app.route('/api/health/feeds')
 def health_feeds():
     get_gold_price(); get_dxy()
@@ -494,14 +557,13 @@ def latest_notification():
     phone=request.args.get('phone','')
     if not phone: return jsonify({"active":FREE_TRIAL_MODE,"free_mode":FREE_TRIAL_MODE,"free_logins":FREE_LOGINS})
     phone=normalize_phone(phone); conn=get_db(); user=conn.execute("SELECT * FROM users WHERE phone=?",(phone,)).fetchone(); conn.close()
-    if FREE_TRIAL_MODE: return jsonify({"active":True,"free_mode":True,"login_count":user['login_count'] if user else 0,"free_logins":FREE_LOGINS,"until":"FREE TRIAL"})
-    if not user: return jsonify({"active":False})
-    if (user['login_count'] or 0)<=FREE_LOGINS: return jsonify({"active":True,"free_trial":True,"login_count":user['login_count'],"free_logins":FREE_LOGINS,"until":user['subscription_until']})
+    if FREE_TRIAL_MODE: return jsonify({"active":True,"free_mode":True,"login_count":user['login_count'] if user else 0,"free_logins":FREE_LOGINS})
+    if not user: return jsonify({"active":False,"until":None,"phone":phone,"latest_notification":None,"login_count":0,"free_logins":FREE_LOGINS})
     active=False
     if user['subscription_until']:
         try: active=datetime.fromisoformat(user['subscription_until'])>datetime.now()
         except Exception: pass
-    latest=[n for n in notif_db if n['phone']==phone]; latest=latest[-1] if latest else None
+    latest = notif_db[-1] if notif_db else None
     return jsonify({"active":active,"until":user['subscription_until'],"phone":phone,"latest_notification":latest,"login_count":user['login_count'],"free_logins":FREE_LOGINS})
 @app.route('/api/my-subscription', methods=['GET'])
 @require_auth
@@ -527,9 +589,7 @@ def api_fcm_reg():
     global fcm_tokens; token=(request.json or {}).get('token')
     if token and token not in fcm_tokens: fcm_tokens.append(token); save_json(FCM_FILE,fcm_tokens)
     return jsonify({"ok":True})
-# Keep Render awake - ping this from UptimeRobot every 5 min
 @app.route('/api/ping')
 def ping(): return jsonify({"pong": True, "time": datetime.now(timezone.utc).isoformat()})
-
-if __name__ == '__main__':
+if __name__ == '__main__':    
     app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 10000)))
