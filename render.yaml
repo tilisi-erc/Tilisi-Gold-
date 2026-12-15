@@ -1,5 +1,11 @@
-envVars:
-    - key: NTFY_TOPIC
-    value: tilisi-gold-alert-254
-    - key: GOLDAPI_KEY
-    sync: false
+services:
+    - type: web
+    name: tilisi-gold-bi
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    envVars:
+            - key: NTFY_TOPIC
+        value: tilisi-gold-alert-254
+            - key: GOLDAPI_KEY
+        sync: false
