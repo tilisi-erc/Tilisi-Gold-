@@ -1,0 +1,5 @@
+envVars:
+    - key: NTFY_TOPIC
+    value: tilisi-gold-alert-254
+    - key: GOLDAPI_KEY
+    sync: false
