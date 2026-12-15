@@ -1,6 +1,6 @@
 services:
     - type: web
-    name: tilisi-gold-bi
+    name: tilisi-gold-
     env: python
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn app:app
