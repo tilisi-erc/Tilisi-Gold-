@@ -1,6 +1,9 @@
-# TILISI GOLD BI v15.8 - RENDER-PROOF
+# TILISI GOLD BI v15.9 - RENDER-PROOF
 # Signal states: WAIT / BUY WATCH / SELL WATCH / BUY READY / SELL READY / BUY / SELL
 # Colors: bg #05070f, gold #ffd700, BUY #00e676, SELL #ff5252, WAIT #ffc107
+# Gates: G1 DXY, G2 TREND, G3 SESSION (permission), G4 LIQ (support), G5 NEWS (permission),
+#        G6 SR (BOS trigger), G7 RSI, G8 YIELD, G9 SILVER (support), G10 SPX (support)
+# Core confirmers: G1, G2, G8, G7 | Support: G4, G9, G10 | USOIL: watchlist only
 import os, base64, requests, json, time, sqlite3, secrets, jwt, threading, atexit
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -14,7 +17,7 @@ load_dotenv()
 app = Flask(__name__)
 CORS(app)
 app.config['SECRET_KEY'] = os.getenv("JWT_SECRET", secrets.token_hex(32))
-print("=== TILISI v15.8 RENDER-PROOF LOADED ===")
+print("=== TILISI v15.9 RENDER-PROOF LOADED ===")
 
 FREE_TRIAL_MODE = True
 FREE_LOGINS = 3
@@ -38,7 +41,7 @@ ALERTS_FILE = _p("tilisi_alerts.json"); FCM_FILE = _p("tilisi_fcm.json"); SUBS_F
 NOTIF_FILE = _p("notifications.json"); PRICE_ALERTS_FILE = _p("price_alerts.json")
 LEVELS_FILE = _p("tilisi_levels.json"); STATE_FILE = _p("tilisi_state.json")
 DB_FILE = _p("tilisi.db")
-UA = {"User-Agent": "Mozilla/5.0 (Tilisi-Gold-BI/15.8)"}
+UA = {"User-Agent": "Mozilla/5.0 (Tilisi-Gold-BI/15.9)"}
 
 def _load_json(path, default):
     try:
@@ -62,8 +65,11 @@ sessions_data = _state.get("sessions_data") or {
 prev_day = levels_store.get("prev_day") or {"date": "", "high": None, "low": None}
 curr_day = levels_store.get("curr_day") or {"date": "", "high": None, "low": None}
 last_gold = _state.get("last_gold") or {"price": None, "at": 0, "source": None}
-last_dxy = _state.get("last_dxy") or {"value": None, "at": 0}
+last_dxy = _state.get("last_dxy") or {"value": None, "at": 0, "change_pct": None, "source": None}
+gold_day_open = _state.get("gold_day_open") or {"date": "", "price": None}
+dxy_day_open = _state.get("dxy_day_open") or {"date": "", "price": None}
 feed_status = {}; _last_bos_key = {"key": None}; _state_lock = threading.Lock()
+_market_cache = {}
 
 def save_json(path, data):
     try:
@@ -73,7 +79,9 @@ def save_levels(): save_json(LEVELS_FILE, {"prev_day": prev_day, "curr_day": cur
 def save_state():
     with _state_lock:
         save_json(STATE_FILE, {"price_history": list(price_history), "asia_data": asia_data,
-            "sessions_data": sessions_data, "last_gold": last_gold, "last_dxy": last_dxy})
+            "sessions_data": sessions_data, "last_gold": last_gold, "last_dxy": last_dxy,
+            "gold_day_open": gold_day_open, "dxy_day_open": dxy_day_open,
+            "last_history_at": _state.get("last_history_at", 0)})
 atexit.register(save_state)
 
 def init_db():
@@ -134,15 +142,63 @@ def get_gold_price():
     p = _try("binance-PAXG", lambda: float(requests.get('https://api.binance.com/api/v3/ticker/price?symbol=PAXGUSDT', timeout=6, headers=UA).json().get("price") or 0))
     if p: return _save_gold(p, "binance-PAXG*")
     return None
+
+def get_yahoo(symbol):
+    """Returns (price, change_pct_vs_prev_close), cached 60s."""
+    now = time.time()
+    hit = _market_cache.get(symbol)
+    if hit and now - hit["at"] < 60:
+        return hit["value"], hit["change_pct"]
+    try:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=5d"
+        d = requests.get(url, timeout=6, headers=UA).json()
+        meta = d["chart"]["result"][0]["meta"]
+        price = float(meta["regularMarketPrice"])
+        prev = float(meta.get("chartPreviousClose") or meta.get("previousClose") or price)
+        change_pct = (price - prev) / prev * 100 if prev else 0.0
+        _market_cache[symbol] = {"value": price, "change_pct": change_pct, "at": now}
+        feed_status[symbol] = f"OK {price:.2f}"
+        return price, change_pct
+    except Exception as e:
+        feed_status[symbol] = f"FAIL {str(e)[:60]}"
+        return (hit["value"], hit["change_pct"]) if hit else (None, None)
+
+def _eat_today():
+    return (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y-%m-%d")
+
 def get_dxy():
+    """Primary: Yahoo DX-Y.NYB (gives level + daily direction).
+       Fallback: computed from FX rates, direction from stored day open."""
+    value, change_pct = get_yahoo("DX-Y.NYB")
+    if value and 80 < value < 130:
+        last_dxy.update({"value": value, "at": time.time(), "change_pct": change_pct, "source": "yahoo"})
+        return value
     try:
         r = requests.get('https://api.exchangerate-api.com/v4/latest/USD', timeout=6, headers=UA).json(); rates = r.get('rates') or {}
         eur_usd = 1.0/float(rates["EUR"]); usd_jpy = float(rates["JPY"]); gbp_usd = 1.0/float(rates["GBP"])
         usd_cad = float(rates["CAD"]); usd_sek = float(rates["SEK"]); usd_chf = float(rates["CHF"])
         dxy = 50.14348112 * (eur_usd**-0.576)*(usd_jpy**0.136)*(gbp_usd**-0.119)*(usd_cad**0.091)*(usd_sek**0.042)*(usd_chf**0.036)
-        if 80 < dxy < 130: last_dxy["value"]=dxy; last_dxy["at"]=time.time(); return dxy
+        if 80 < dxy < 130:
+            today = _eat_today()
+            if dxy_day_open.get("date") != today or not dxy_day_open.get("price"):
+                dxy_day_open.update({"date": today, "price": dxy})
+            change_pct = (dxy - dxy_day_open["price"]) / dxy_day_open["price"] * 100
+            last_dxy.update({"value": dxy, "at": time.time(), "change_pct": change_pct, "source": "computed"})
+            return dxy
     except Exception: pass
     return None
+
+def get_watchlist():
+    yld, yld_chg = get_yahoo("%5ETNX")
+    if yld and yld > 20: yld = yld / 10.0
+    silver, silver_chg = get_yahoo("SI%3DF")
+    spx, spx_chg = get_yahoo("%5EGSPC")
+    oil, oil_chg = get_yahoo("CL%3DF")
+    def r2(v): return round(v, 2) if v is not None else None
+    return {"us10y": r2(yld), "us10y_change": r2(yld_chg), "silver": r2(silver),
+            "silver_change": r2(silver_chg), "spx": r2(spx), "spx_change": r2(spx_chg),
+            "oil": r2(oil), "oil_change": r2(oil_chg)}
+
 def ema(prices, period):
     if len(prices) < period: return None
     k=2/(period+1); e=prices[0]
@@ -158,7 +214,7 @@ def rsi_from_prices(prices, period=14):
     return 100-(100/(1+ag/al))
 def update_day_levels(price):
     global prev_day, curr_day
-    today=datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today=_eat_today()
     if curr_day.get("date")!=today:
         if curr_day.get("date") and curr_day.get("high") is not None: prev_day={"date":curr_day["date"],"high":curr_day["high"],"low":curr_day["low"]}
         curr_day={"date":today,"high":price,"low":price}; save_levels()
@@ -175,17 +231,24 @@ def session_for_eat_hour(h):
     return "sydney"
 def session_label(name, h):
     return {"sydney": f"Sydney {h}:00", "asia": f"Asia {h}:00", "london": f"London {h}:00", "ny": f"NY {h}:00"}.get(name, f"{name} {h}:00")
+def _session_key(name, now_eat):
+    starts = {"sydney": 1, "asia": 3, "london": 10, "ny": 15}
+    start = now_eat.replace(hour=starts[name], minute=0, second=0, microsecond=0)
+    if now_eat < start: start -= timedelta(days=1)
+    return start.strftime("%Y-%m-%d")
 def update_session_ranges(price, eat_hour):
     global asia_data, sessions_data
-    today=datetime.now(timezone.utc).strftime("%Y-%m-%d"); active=[]
+    now_eat = datetime.now(timezone.utc) + timedelta(hours=3)
+    active=[]
     if 1 <= eat_hour <= 9: active.append("sydney")
     if 3 <= eat_hour <= 11: active.append("asia")
     if 10 <= eat_hour <= 18: active.append("london")
     if eat_hour >= 15 or eat_hour == 0: active.append("ny")
     if not active: active=["asia"]
     for s in active:
+        key=_session_key(s, now_eat)
         d=sessions_data.get(s) or {"date":"","high":None,"low":None}
-        if d["date"]!=today or d["high"] is None: d={"date":today,"high":price,"low":price}
+        if d["date"]!=key or d["high"] is None: d={"date":key,"high":price,"low":price}
         else: d["high"]=max(d["high"],price); d["low"]=min(d["low"],price)
         sessions_data[s]=d
         if s=="asia": asia_data=d
@@ -200,7 +263,8 @@ def get_prev_session_range(eat_hour):
 def _feed_down_response(reason):
     return {"engine_status":"FEED_DOWN","engine_note":reason,"signal":"WAIT","confidence":0,"bos_up":False,"gauge_score":0,
         "gold":last_gold["price"],"gold_source":last_gold["source"],"gold_stale_seconds":int(time.time()-last_gold["at"]) if last_gold["at"] else None,
-        "dxy":last_dxy["value"],"rsi":None,"regime":"FEED_DOWN","gates":{},"score_buy":0,"score_sell":0,"notify_stage":"FEED_DOWN",
+        "dxy":last_dxy["value"],"dxy_change":last_dxy.get("change_pct"),"rsi":None,"regime":"FEED_DOWN","gates":{},"score_buy":0,"score_sell":0,"notify_stage":"FEED_DOWN",
+        "watchlist":{},"core_buy":0,"core_sell":0,
         "timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {(datetime.now(timezone.utc).hour+3)%24}:00 EAT",
         "ai_analyst":"FEED DOWN - Do not trade off this screen. Check MT5.","invalidation":"Feed down",
         "bos_levels":{"high":None,"low":None,"buy_trigger":None,"sell_trigger":None},"feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)}
@@ -209,75 +273,137 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
     if gold_price is None: gold_price=get_gold_price()
     if gold_price is None: return _feed_down_response("All gold feeds failed. Showing last good price only.")
     if dxy_val is None: dxy_val=get_dxy()
-    price_history.append(float(gold_price)); prices=list(price_history); save_state()
+    dxy_change = last_dxy.get("change_pct")
+    # Append to history at most once per minute, so EMA/RSI are not tick noise
+    now_ts=time.time()
+    if now_ts - _state.get("last_history_at", 0) >= 60:
+        price_history.append(float(gold_price)); _state["last_history_at"]=now_ts
+    prices=list(price_history)
+    today=_eat_today()
+    if gold_day_open.get("date")!=today or not gold_day_open.get("price"):
+        gold_day_open.update({"date":today,"price":gold_price})
+    gold_change_pct=(gold_price-gold_day_open["price"])/gold_day_open["price"]*100
+    save_state()
     eat_hour=(datetime.now(timezone.utc).hour+3)%24
     update_session_ranges(gold_price, eat_hour)
     sess_name, range_high, range_low = get_prev_session_range(eat_hour)
     pd=update_day_levels(gold_price); pdh=pd.get("high"); pdl=pd.get("low")
     if range_high is None or range_low is None:
         return {"engine_status":"SCANNING","engine_note":"Session range forming","bos_levels":{"high":None,"low":None,"buy_trigger":None,"sell_trigger":None},
-            "signal":"WAIT","confidence":0,"bos_up":False,"gauge_score":0,"gold":round(gold_price,2),"gold_source":last_gold["source"],"dxy":round(dxy_val,2) if dxy_val else None,"rsi":None,"regime":"SCANNING","gates":{},"score_buy":0,"score_sell":0,"notify_stage":"SCANNING","timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT","ai_analyst":"Waiting for session range","invalidation":"No BOS yet","feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
+            "signal":"WAIT","confidence":0,"bos_up":False,"gauge_score":0,"gold":round(gold_price,2),"gold_source":last_gold["source"],"dxy":round(dxy_val,2) if dxy_val else None,"dxy_change":round(dxy_change,2) if dxy_change is not None else None,"rsi":None,"regime":"SCANNING","gates":{},"score_buy":0,"score_sell":0,"notify_stage":"SCANNING","watchlist":get_watchlist(),"core_buy":0,"core_sell":0,"timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT","ai_analyst":"Waiting for session range","invalidation":"No BOS yet","feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
     BOS_BUFFER=5.0; bos_buy_level=range_high+BOS_BUFFER; bos_sell_level=range_low-BOS_BUFFER; gates={}
+    # G1 DXY - core confirmer. Level decides, direction shown in note
     if dxy_val is None: g1_buy,g1_sell,g1_note="WAIT","WAIT","DXY feed down"
-    elif dxy_val<99.8: g1_buy,g1_sell,g1_note="PASS","FAIL",f"DXY {dxy_val:.2f}"
-    elif dxy_val>100.8: g1_buy,g1_sell,g1_note="FAIL","PASS",f"DXY {dxy_val:.2f}"
-    else: g1_buy,g1_sell,g1_note="WAIT","WAIT",f"DXY {dxy_val:.2f}"
-    gates['G1_DXY']={"buy_status":g1_buy,"sell_status":g1_sell,"weight":0.30,"note":g1_note}
+    elif dxy_val<106.0: g1_buy,g1_sell,g1_note="PASS","FAIL",f"DXY {dxy_val:.2f} ({dxy_change:+.2f}%)" if dxy_change is not None else f"DXY {dxy_val:.2f}"
+    elif dxy_val>106.5: g1_buy,g1_sell,g1_note="FAIL","PASS",f"DXY {dxy_val:.2f} ({dxy_change:+.2f}%)" if dxy_change is not None else f"DXY {dxy_val:.2f}"
+    else: g1_buy,g1_sell,g1_note="WAIT","WAIT",f"DXY {dxy_val:.2f} ({dxy_change:+.2f}%)" if dxy_change is not None else f"DXY {dxy_val:.2f}"
+    gates['G1_DXY']={"buy_status":g1_buy,"sell_status":g1_sell,"weight":0.15,"note":g1_note}
+    # G2 TREND - core confirmer
     ema50=ema(prices,50); ema200=ema(prices,200)
     if ema50 is None or ema200 is None: g2_buy,g2_sell,tn="WAIT","WAIT",f"Collecting history ({len(prices)}/200)"
     elif gold_price>ema50>ema200: g2_buy,g2_sell,tn="PASS","FAIL",f"UP EMA50 {ema50:.0f} > EMA200 {ema200:.0f}"
     elif gold_price<ema50<ema200: g2_buy,g2_sell,tn="FAIL","PASS",f"DOWN EMA50 {ema50:.0f} < EMA200 {ema200:.0f}"
     else: g2_buy,g2_sell,tn="WAIT","WAIT",f"RANGING EMA50 {ema50:.0f} EMA200 {ema200:.0f}"
-    gates['G2_TREND']={"buy_status":g2_buy,"sell_status":g2_sell,"weight":0.25,"note":tn}
+    gates['G2_TREND']={"buy_status":g2_buy,"sell_status":g2_sell,"weight":0.15,"note":tn}
+    # G3 SESSION - permission only, does not score
     sess=session_label(session_for_eat_hour(eat_hour), eat_hour)
-    gates['G3_SESSION']={"buy_status":"PASS","sell_status":"PASS","weight":0.10,"note":sess}
+    gates['G3_SESSION']={"buy_status":"PASS","sell_status":"PASS","weight":0,"note":sess}
+    # G4 LIQ - support
     if pdl is None or pdh is None: g4b,g4s,liq="WAIT","WAIT","No prev day yet"
     elif gold_price<pdl+8: g4b,g4s,liq="PASS","WAIT",f"Near PDL {pdl:.0f}"
     elif gold_price>pdh-8: g4b,g4s,liq="WAIT","PASS",f"Near PDH {pdh:.0f}"
     else: g4b,g4s,liq="WAIT","WAIT",f"Mid PDH {pdh:.0f} PDL {pdl:.0f}"
     gates['G4_LIQ']={"buy_status":g4b,"sell_status":g4s,"weight":0.10,"note":liq}
+    # G5 NEWS - permission only, blocking
     is_news=eat_hour in [15,16]; g5="FAIL" if is_news else "PASS"
-    gates['G5_NEWS']={"buy_status":g5,"sell_status":g5,"weight":0.15,"blocking":True,"note":"RED NEWS 15-16 EAT" if is_news else "No news block"}
+    gates['G5_NEWS']={"buy_status":g5,"sell_status":g5,"weight":0,"blocking":True,"note":"RED NEWS 15-16 EAT" if is_news else "No news block"}
+    # G6 SR - BOS trigger reference, does not score
     if pdh is not None and abs(gold_price-pdh)<5: g6b,g6s,sr="FAIL","PASS",f"Res PDH {pdh:.0f}"
     elif pdl is not None and abs(gold_price-pdl)<5: g6b,g6s,sr="PASS","FAIL",f"Sup PDL {pdl:.0f}"
     else: g6b,g6s,sr="WAIT","WAIT","Mid"
-    gates['G6_SR']={"buy_status":g6b,"sell_status":g6s,"weight":0.05,"note":sr}
+    gates['G6_SR']={"buy_status":g6b,"sell_status":g6s,"weight":0,"note":sr}
+    # G7 RSI - core confirmer. Extremes block chasing, they do not confirm
     rsi=rsi_from_prices(prices,14)
     if rsi is None: g7b,g7s,rsi_note="WAIT","WAIT",f"Collecting RSI ({len(prices)}/15)"
-    elif 30<=rsi<=55: g7b,g7s,rsi_note="PASS","WAIT",f"RSI {rsi:.0f}"
     elif rsi>75: g7b,g7s,rsi_note="FAIL","WAIT",f"RSI {rsi:.0f} overbought"
-    elif rsi<30: g7b,g7s,rsi_note="WAIT","PASS",f"RSI {rsi:.0f} oversold"
+    elif rsi<25: g7b,g7s,rsi_note="WAIT","FAIL",f"RSI {rsi:.0f} oversold"
+    elif rsi>=55: g7b,g7s,rsi_note="PASS","FAIL",f"RSI {rsi:.0f}"
+    elif rsi<=45: g7b,g7s,rsi_note="FAIL","PASS",f"RSI {rsi:.0f}"
     else: g7b,g7s,rsi_note="WAIT","WAIT",f"RSI {rsi:.0f}"
-    gates['G7_RSI']={"buy_status":g7b,"sell_status":g7s,"weight":0.05,"note":rsi_note}
-    score_buy=sum(g['weight'] for g in gates.values() if g['buy_status']=="PASS")
-    score_sell=sum(g['weight'] for g in gates.values() if g['sell_status']=="PASS")
-    gauge_score=int(round((score_buy-score_sell)*100))
+    gates['G7_RSI']={"buy_status":g7b,"sell_status":g7s,"weight":0.15,"note":rsi_note}
+    # Watchlist feeds
+    wl=get_watchlist()
+    # G8 YIELD - core confirmer
+    yld=wl["us10y"]
+    if yld is None: g8b,g8s,g8n="WAIT","WAIT","US10Y feed down"
+    elif yld<5.00: g8b,g8s,g8n="PASS","FAIL",f"US10Y {yld:.2f}%"
+    elif yld>5.05: g8b,g8s,g8n="FAIL","PASS",f"US10Y {yld:.2f}%"
+    else: g8b,g8s,g8n="WAIT","WAIT",f"US10Y {yld:.2f}%"
+    gates['G8_YIELD']={"buy_status":g8b,"sell_status":g8s,"weight":0.15,"note":g8n}
+    # G9 SILVER - support. Silver leading gold confirms direction
+    sil_chg=wl["silver_change"]
+    if sil_chg is None: g9b,g9s,g9n="WAIT","WAIT","Silver feed down"
+    elif sil_chg < gold_change_pct - 0.3: g9b,g9s,g9n="FAIL","PASS",f"Silver {sil_chg:+.2f}% vs Gold {gold_change_pct:+.2f}%"
+    elif sil_chg > gold_change_pct + 0.3: g9b,g9s,g9n="PASS","FAIL",f"Silver {sil_chg:+.2f}% vs Gold {gold_change_pct:+.2f}%"
+    else: g9b,g9s,g9n="WAIT","WAIT",f"Silver {sil_chg:+.2f}% vs Gold {gold_change_pct:+.2f}%"
+    gates['G9_SILVER']={"buy_status":g9b,"sell_status":g9s,"weight":0.10,"note":g9n}
+    # G10 SPX - support, with DXY direction rule
+    spx_chg=wl["spx_change"]
+    if spx_chg is None: g10b,g10s,g10n="WAIT","WAIT","SPX feed down"
+    elif spx_chg <= -2.0: g10b,g10s,g10n="FAIL","PASS",f"SPX {spx_chg:+.2f}% liquidation"
+    elif spx_chg >= 0.3: g10b,g10s,g10n="FAIL","PASS",f"SPX {spx_chg:+.2f}% risk-on"
+    elif -1.5 <= spx_chg <= -0.3 and dxy_change is not None and dxy_change < 0:
+        g10b,g10s,g10n="PASS","FAIL",f"SPX {spx_chg:+.2f}% DXY {dxy_change:+.2f}% safe haven"
+    elif -1.5 <= spx_chg <= -0.3 and dxy_change is not None and dxy_change > 0:
+        g10b,g10s,g10n="FAIL","PASS",f"SPX {spx_chg:+.2f}% DXY {dxy_change:+.2f}% cash bid"
+    elif -1.5 <= spx_chg <= -0.3:
+        g10b,g10s,g10n="WAIT","WAIT",f"SPX {spx_chg:+.2f}% DXY direction unknown"
+    else: g10b,g10s,g10n="WAIT","WAIT",f"SPX {spx_chg:+.2f}%"
+    gates['G10_SPX']={"buy_status":g10b,"sell_status":g10s,"weight":0.10,"note":g10n}
+
+    # Scoring: core 4 x 15 + support 3 x 10 + BOS 10 = 100. No veto, balanced.
+    CORE=['G1_DXY','G2_TREND','G8_YIELD','G7_RSI']
+    SUPPORT=['G4_LIQ','G9_SILVER','G10_SPX']
+    score_buy=sum(gates[k]['weight'] for k in CORE+SUPPORT if gates[k]['buy_status']=="PASS")
+    score_sell=sum(gates[k]['weight'] for k in CORE+SUPPORT if gates[k]['sell_status']=="PASS")
+    core_buy=sum(1 for k in CORE if gates[k]['buy_status']=="PASS")
+    core_sell=sum(1 for k in CORE if gates[k]['sell_status']=="PASS")
     bos_type="BUY" if gold_price>bos_buy_level else "SELL" if gold_price<bos_sell_level else None
+    bos_points=0.10 if bos_type=="BUY" else -0.10 if bos_type=="SELL" else 0
+    gauge_score=int(round((score_buy-score_sell+bos_points)*100))
+    conf_buy=int(round(score_buy/0.90*100)); conf_sell=int(round(score_sell/0.90*100))
+
     base={"bos_levels":{"high":round(range_high,2),"low":round(range_low,2),"buy_trigger":round(bos_buy_level,2),"sell_trigger":round(bos_sell_level,2)},
-        "gauge_score":gauge_score,"gold":round(gold_price,2),"gold_source":last_gold["source"],"dxy":round(dxy_val,2) if dxy_val else None,
+        "gauge_score":gauge_score,"gold":round(gold_price,2),"gold_source":last_gold["source"],
+        "gold_change":round(gold_change_pct,2),
+        "dxy":round(dxy_val,2) if dxy_val else None,
+        "dxy_change":round(dxy_change,2) if dxy_change is not None else None,
         "rsi":round(rsi,1) if rsi else None,"gates":gates,"score_buy":round(score_buy,2),"score_sell":round(score_sell,2),
+        "core_buy":core_buy,"core_sell":core_sell,"watchlist":wl,
         "timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT",
-        "invalidation":f"BUY <{bos_sell_level:.0f} | SELL >{bos_buy_level:.0f}","feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
+        "invalidation":f"BUY invalid <{bos_sell_level:.0f} | SELL invalid >{bos_buy_level:.0f}",
+        "feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
     if is_news:
         return {**base,"engine_status":"BLOCKED","engine_note":"Red news block 15-16 EAT","signal":"WAIT","confidence":0,"bos_up":bool(bos_type),"regime":"BLOCKED","notify_stage":"BLOCKED_NEWS","ai_analyst":"News block active"}
     if not bos_type:
         dist_buy=bos_buy_level-gold_price; dist_sell=gold_price-bos_sell_level
         if gauge_score<=-20:
-            signal="SELL READY" if dist_sell<=3 else "SELL WATCH"; stage="READY" if dist_sell<=3 else "WATCH"; conf=int(score_sell*100)
+            signal="SELL READY" if dist_sell<=3 else "SELL WATCH"; stage="READY" if dist_sell<=3 else "WATCH"; conf=conf_sell
         elif gauge_score>=20:
-            signal="BUY READY" if dist_buy<=3 else "BUY WATCH"; stage="READY" if dist_buy<=3 else "WATCH"; conf=int(score_buy*100)
+            signal="BUY READY" if dist_buy<=3 else "BUY WATCH"; stage="READY" if dist_buy<=3 else "WATCH"; conf=conf_buy
         else:
-            signal,stage,conf="WAIT","SCANNING",int(max(score_buy,score_sell)*100)
-        return {**base,"engine_status":"SCANNING","engine_note":f"{sess_name.upper()} {range_low:.1f}-{range_high:.1f} Waiting BOS","signal":signal,"confidence":conf,"bos_up":False,"regime":"SCANNING","notify_stage":stage,"ai_analyst":f"IDLE ${range_low:.0f}-${range_high:.0f} Bull {int(score_buy*100)}% Bear {int(score_sell*100)}%"}
+            signal,stage,conf="WAIT","SCANNING",max(conf_buy,conf_sell)
+        return {**base,"engine_status":"SCANNING","engine_note":f"{sess_name.upper()} {range_low:.1f}-{range_high:.1f} Waiting BOS","signal":signal,"confidence":conf,"bos_up":False,"regime":"SCANNING","notify_stage":stage,"ai_analyst":f"IDLE ${range_low:.0f}-${range_high:.0f} Bull {conf_buy}% Bear {conf_sell}% Core BUY {core_buy}/4 SELL {core_sell}/4"}
+    # BOS is the trigger, core confirmers decide strength. 3/4+ confirmed, 2/4 ready, below that watch.
     if bos_type=="BUY":
-        if score_buy>=0.70: signal,conf,stage="BUY",int(score_buy*100),"CONFIRMED"
-        elif score_buy>=0.40: signal,conf,stage="BUY READY",int(score_buy*100),"WEAK_BOS"
-        else: signal,conf,stage="BUY WATCH",int(score_buy*100),"BOS_UP"
+        if core_buy>=3: signal,conf,stage="BUY",conf_buy,"CONFIRMED"
+        elif core_buy==2: signal,conf,stage="BUY READY",conf_buy,"WEAK_BOS"
+        else: signal,conf,stage="BUY WATCH",conf_buy,"BOS_UP"
     else:
-        if score_sell>=0.70: signal,conf,stage="SELL",int(score_sell*100),"CONFIRMED"
-        elif score_sell>=0.40: signal,conf,stage="SELL READY",int(score_sell*100),"WEAK_BOS"
-        else: signal,conf,stage="SELL WATCH",int(score_sell*100),"BOS_UP"
-    return {**base,"engine_status":f"BOS {bos_type} ACTIVE","engine_note":f"BOS {bos_type} {gold_price:.1f}","bos_type":bos_type,"bos_up":True,"signal":signal,"confidence":conf,"regime":"TRENDING" if g2_buy=="PASS" or gates['G2_TREND']['sell_status']=="PASS" else "RANGING","notify_stage":stage,"ai_analyst":f"ENGINE {bos_type} Bull {int(score_buy*100)}% Bear {int(score_sell*100)}%"}
+        if core_sell>=3: signal,conf,stage="SELL",conf_sell,"CONFIRMED"
+        elif core_sell==2: signal,conf,stage="SELL READY",conf_sell,"WEAK_BOS"
+        else: signal,conf,stage="SELL WATCH",conf_sell,"BOS_UP"
+    return {**base,"engine_status":f"BOS {bos_type} ACTIVE","engine_note":f"BOS {bos_type} {gold_price:.1f} Core {core_buy if bos_type=='BUY' else core_sell}/4","bos_type":bos_type,"bos_up":True,"signal":signal,"confidence":conf,"regime":"TRENDING" if g2_buy=="PASS" or gates['G2_TREND']['sell_status']=="PASS" else "RANGING","notify_stage":stage,"ai_analyst":f"ENGINE {bos_type} Bull {conf_buy}% Bear {conf_sell}% Core BUY {core_buy}/4 SELL {core_sell}/4"}
 
 def alert_loop():
     sent=set()
@@ -347,7 +473,7 @@ DASH_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="vie
 .brand{display:flex;justify-content:space-between;align-items:center}.pill{font-size:11px;padding:5px 10px;border-radius:999px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14)}
 .card{background:linear-gradient(145deg,rgba(255,255,255,.12),rgba(255,255,255,.04));border:1px solid rgba(255,255,255,.16);border-radius:20px;padding:16px;margin:12px 0;backdrop-filter:blur(12px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
 .card.feeddown{border-color:#ff5252}.banner{display:none;background:#ff5252;color:#fff;border-radius:12px;padding:12px;text-align:center;font-weight:800}.banner.show{display:block}
-.price{font-size:42px;font-weight:900}.muted{color:#9aa7c7;font-size:13px}.row{display:flex;gap:10px}.big{font-size:26px;font-weight:800}
+.price{font-size:42px;font-weight:900}.muted{color:#9aa7c7;font-size:13px}.row{display:flex;gap:10px;flex-wrap:wrap}.big{font-size:26px;font-weight:800}
 .wait{color:#ffc107}.buy{color:#00e676}.sell{color:#ff5252}.gold{color:#ffd700}
 .gate{display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.08);font-size:13px}
 .badge{padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800}.PASS{background:rgba(0,230,118,.18);color:#00e676}.FAIL{background:rgba(255,82,82,.18);color:#ff5252}.WAITB{background:rgba(255,193,7,.18);color:#ffc107}
@@ -359,6 +485,12 @@ button{padding:12px;border:0;border-radius:14px;font-weight:900;cursor:pointer}.
 <div class="banner" id="feedBanner">FEED DOWN - CHECK MT5<br><span style="font-weight:400;font-size:12px">Last good price below is NOT live.</span></div>
 <div class="card" id="priceCard"><div class="muted">XAUUSD - <span id="liveLabel">LIVE</span> - <span id="srcLabel"></span></div><div class="price" id="goldPrice">--</div><div class="muted" id="staleLine">Connecting...</div>
 <div class="row" style="margin-top:12px"><div><div class="muted">DXY</div><b id="dxyVal">-</b></div><div><div class="muted">RSI</div><b id="rsiVal">-</b></div><div><div class="muted">SESSION RANGE</div><b id="asiaVal">-</b></div></div></div>
+<div class="card"><b>WATCHLIST</b><div class="row" style="margin-top:8px">
+<div><div class="muted">US10Y</div><b id="wlYield">-</b></div>
+<div><div class="muted">SILVER</div><b id="wlSilver">-</b></div>
+<div><div class="muted">SPX</div><b id="wlSpx">-</b></div>
+<div><div class="muted">USOIL</div><b id="wlOil">-</b></div>
+</div><div class="small" style="margin-top:6px">USOIL is watchlist only, not a gate.</div></div>
 <div class="card"><div class="muted">SIGNAL</div><div class="big"><span id="signalVal" class="wait">WAIT</span> - <span id="confVal">0%</span></div><div class="muted" id="engineNote">Waiting...</div><div class="small" id="invalidation">-</div>
 <div class="gauge-wrap"><div class="gauge"><svg viewBox="0 0 260 150"><path d="M 20 130 A 110 110 0 0 1 240 130" fill="none" stroke="#222a3a" stroke-width="18" stroke-linecap="round"/><path d="M 20 130 A 110 110 0 0 1 95 30" fill="none" stroke="#ff5252" stroke-width="18" stroke-linecap="round"/><path d="M 95 30 A 110 110 0 0 1 165 30" fill="none" stroke="#ffc107" stroke-width="18"/><path d="M 165 30 A 110 110 0 0 1 240 130" fill="none" stroke="#00e676" stroke-width="18" stroke-linecap="round"/><g id="needle" class="needle"><line x1="130" y1="130" x2="130" y2="42" stroke="#fff" stroke-width="4" stroke-linecap="round"/><circle cx="130" cy="130" r="10" fill="#ffd700"/><circle cx="130" cy="130" r="4" fill="#05070f"/></g></svg></div><div class="gauge-labels"><span class="sell">SELL</span><span class="wait">WAIT</span><span class="buy">BUY</span></div><div class="gauge-value" id="gaugeVal">Score 0</div></div>
 <div class="row" style="margin-top:14px"><button class="btn-buy" onclick="openMT5('BUY')">BUY - MT5</button><button class="btn-wait" onclick="openMT5('WAIT')">WAIT - MT5</button><button class="btn-sell" onclick="openMT5('SELL')">SELL - MT5</button></div></div>
@@ -374,6 +506,7 @@ const token=localStorage.getItem('tilisi_token'); if(!token) location.href='/';
 let lastData={};
 function fmt(v){return (v===null||v===undefined)?'-':v}
 function money(v){return (v===null||v===undefined)?'--':'$'+Number(v).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}
+function pct(v){if(v===null||v===undefined)return '';return ' ('+(v>=0?'+':'')+Number(v).toFixed(2)+'%)';}
 function staleText(s){if(s===null||s===undefined)return 'No live price yet';if(s<60)return 'Live - '+s+'s ago';return 'Last good '+Math.floor(s/60)+'m ago - NOT LIVE';}
 function openMT5(action){try{navigator.clipboard.writeText('TILISI '+action+' | XAUUSD '+document.getElementById('goldPrice').textContent);}catch(e){}
 const isIOS=/iPad|iPhone|iPod/.test(navigator.userAgent);window.location.href='mt5://';
@@ -395,7 +528,12 @@ document.getElementById('liveLabel').style.color=isDown?'#ff5252':'#00e676';
 document.getElementById('srcLabel').textContent=d.gold_source?('via '+d.gold_source):'';
 document.getElementById('goldPrice').textContent=money(d.gold);
 document.getElementById('staleLine').textContent=isDown?staleText(d.gold_stale_seconds):'Live price from feed';
-document.getElementById('dxyVal').textContent=fmt(d.dxy);document.getElementById('rsiVal').textContent=fmt(d.rsi);
+document.getElementById('dxyVal').textContent=fmt(d.dxy)+pct(d.dxy_change);document.getElementById('rsiVal').textContent=fmt(d.rsi);
+const wl=d.watchlist||{};
+document.getElementById('wlYield').textContent=fmt(wl.us10y)+pct(wl.us10y_change);
+document.getElementById('wlSilver').textContent=fmt(wl.silver)+pct(wl.silver_change);
+document.getElementById('wlSpx').textContent=fmt(wl.spx)+pct(wl.spx_change);
+document.getElementById('wlOil').textContent=fmt(wl.oil)+pct(wl.oil_change);
 const bl=d.bos_levels||{};document.getElementById('asiaVal').textContent=(bl.high&&bl.low)?bl.low.toFixed(1)+' - '+bl.high.toFixed(1):'Forming...';
 const sig=isDown?'WAIT':(d.signal||'WAIT');const el=document.getElementById('signalVal');el.textContent=sig;
 el.className=sig.includes('BUY')?'buy':sig.includes('SELL')?'sell':'wait';
@@ -418,11 +556,11 @@ def index(): return Response(LOGIN_HTML, mimetype='text/html')
 @app.route('/dashboard')
 def dashboard_page(): return Response(DASH_HTML, mimetype='text/html')
 @app.route('/health')
-def health(): return jsonify({"status":"ok","version":"15.8","time":datetime.now(timezone.utc).isoformat(),"last_gold":last_gold,"feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"data_dir":DATA_DIR})
+def health(): return jsonify({"status":"ok","version":"15.9","time":datetime.now(timezone.utc).isoformat(),"last_gold":last_gold,"feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"data_dir":DATA_DIR})
 @app.route('/api/health/feeds')
 def health_feeds():
     get_gold_price(); get_dxy()
-    return jsonify({"last_gold":last_gold,"last_dxy":last_dxy,"feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)})
+    return jsonify({"last_gold":last_gold,"last_dxy":last_dxy,"watchlist":get_watchlist(),"feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)})
 @app.route('/api/status')
 def api_status(): return jsonify(v9_bos_engine())
 @app.route('/api/test-push', methods=['POST'])
