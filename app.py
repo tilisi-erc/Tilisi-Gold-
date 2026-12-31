@@ -907,6 +907,6 @@ def api_fcm_reg():
     return jsonify({"ok":True})
 @app.route('/api/ping')
 def ping(): return jsonify({"pong":True,"time":datetime.now(timezone.utc).isoformat()})
-    if __name__ == '__main__':
+if __name__ == '__main__':
         app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 10000)))
         
