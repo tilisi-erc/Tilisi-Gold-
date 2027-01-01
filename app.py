@@ -114,7 +114,31 @@ def broadcast_notification(phone, amount, receipt, days):
     save_json(NOTIF_FILE, notif_db)
 
 push_error = {"msg": ""}
+TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+USE_TG = bool(TG_TOKEN and TG_CHAT)
+
+def push_ready(): return USE_TG or bool(NTFY_TOPIC)
+
+def send_telegram(title, msg):
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json={"chat_id": TG_CHAT, "text": f"{title}\n{msg}"}, timeout=8)
+        if r.ok: return True
+        push_error["msg"] = f"Telegram rejected it: {r.status_code} {r.json().get('description','')[:120]}"
+    except Exception as e: push_error["msg"] = f"Telegram unreachable: {type(e).__name__}"  # never print the URL, it holds the token
+    print(push_error["msg"]); return False
+
 def send_push(title, msg, topic=None):
+    """Sends to both channels; True if at least one accepts. push_error lists any failure."""
+    errors = []; ok = False
+    for name, ready, send in (("Telegram", USE_TG, lambda: send_telegram(title, msg)), ("ntfy", bool(NTFY_TOPIC), lambda: send_ntfy(title, msg, topic))):
+        if not ready: continue
+        if send(): ok = True; errors.append(f"{name}: sent")
+        else: errors.append(push_error["msg"])
+    push_error["msg"] = " | ".join(errors) or "No alert channel set up in Render."
+    return ok
+
+def send_ntfy(title, msg, topic=None):
     if not NTFY_TOPIC: push_error["msg"] = "NTFY_TOPIC not set in Render."; return False
     try:
         r = requests.post(f"https://ntfy.sh/{topic or NTFY_TOPIC}", data=msg.encode("utf-8"),
@@ -315,12 +339,12 @@ def _feed_down_response(reason, status="FEED_DOWN"):
         "gold":last_gold["price"],"gold_source":last_gold["source"],
         "gold_stale_seconds":int(time.time()-last_gold["at"]) if last_gold["at"] else None,
         "dxy":last_dxy["value"],"dxy_change":last_dxy.get("change_pct"),"rsi":None,"regime":"FEED_DOWN",
-        "gates":{},"score_buy":0,"score_sell":0,"notify_stage":"FEED_DOWN","watchlist":{},
+        "gates":{},"score_buy":0,"score_sell":0,"notify_stage":"FEED_DOWN","watchlist":get_watchlist(),
         "core_buy":0,"core_sell":0,"pdh":prev_day.get("high"),"pdl":prev_day.get("low"),"volume_gate":None,
         "timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {(datetime.now(timezone.utc).hour+3)%24}:00 EAT",
         "ai_analyst":reason,"invalidation":"No signal",
         "bos_levels":{"high":None,"low":None,"buy_trigger":None,"sell_trigger":None},
-        "feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)}
+        "feed_status":feed_status,"ntfy_configured":push_ready(),"telegram":USE_TG}
 
 def v9_bos_engine(gold_price=None, dxy_val=None):
     if gold_price is None: gold_price=get_gold_price()
@@ -360,7 +384,7 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
             "volume_gate":round(volume_gate,2) if volume_gate else None,
             "timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT",
             "ai_analyst":"Waiting for session range","invalidation":"No BOS yet",
-            "feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
+            "feed_status":feed_status,"ntfy_configured":push_ready(),"telegram":USE_TG,"session":sess_name}
     BOS_BUFFER=5.0; bos_buy_level=range_high+BOS_BUFFER; bos_sell_level=range_low-BOS_BUFFER; gates={}
     # G1 DXY - core confirmer. Level decides, direction shown in note.
     dxy_note = (f"DXY {dxy_val:.2f} ({dxy_change:+.2f}%)" if dxy_change is not None
@@ -467,7 +491,7 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
         "core_buy":core_buy,"core_sell":core_sell,"watchlist":wl,
         "timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {eat_hour}:00 EAT",
         "invalidation":f"BUY invalid <{bos_sell_level:.0f} | SELL invalid >{bos_buy_level:.0f}",
-        "feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
+        "feed_status":feed_status,"ntfy_configured":push_ready(),"telegram":USE_TG,"session":sess_name}
     if is_news:
         return {**base,"engine_status":"BLOCKED","engine_note":"Red news block","signal":"WAIT",
                 "confidence":0,"bos_up":bool(bos_type),"regime":"BLOCKED","notify_stage":"BLOCKED_NEWS",
@@ -520,7 +544,7 @@ def alert_loop():
         try:
             time.sleep(30)
             data=get_signal()  # runs even without ntfy, so history keeps building
-            if data["engine_status"] in ("FEED_DOWN","CLOSED","STALE") or not NTFY_TOPIC: continue
+            if data["engine_status"] in ("FEED_DOWN","CLOSED","STALE") or not push_ready(): continue
             price=data["gold"]
             for a in list(price_alerts):
                 if abs(price-float(a.get('price',0)))<2 and send_push("TILISI ALERT", f"XAUUSD hit ${price:.2f}. Check MT5.", user_topic(a.get('user_id'))):
@@ -637,7 +661,7 @@ button{padding:12px;border:0;border-radius:14px;font-weight:900;cursor:pointer}
 <span><span class="pill" id="clock">--</span>
 <button onclick="logout()" style="background:rgba(255,255,255,.12);color:#fff;padding:8px 10px">Logout</button></span></div>
 <div class="banner" id="feedBanner">FEED DOWN - CHECK MT5<br>
-<span style="font-weight:400;font-size:12px">Last good price below is NOT live.</span></div>
+</div>
 
 <section class="page active" id="page-signal">
 <div class="card" id="priceCard"><div class="muted">XAUUSD - <span id="liveLabel">LIVE</span> - <span id="srcLabel"></span></div>
@@ -678,9 +702,9 @@ button{padding:12px;border:0;border-radius:14px;font-weight:900;cursor:pointer}
 </section>
 
 <section class="page" id="page-alerts">
-<div class="card"><b>NOTIFICATIONS - ntfy</b>
+<div class="card"><b>NOTIFICATIONS</b>
 <div class="small" id="ntfyState" style="margin-top:6px">Checking...</div>
-<button class="btn-gold" style="margin-top:12px" onclick="testPush()">Test ntfy Notification</button>
+<button class="btn-gold" style="margin-top:12px" onclick="testPush()">Test Notification</button>
 <button class="btn-ghost" style="margin-top:8px" onclick="setAlert()">Set Price Alert at Current Price</button>
 </div>
 </section>
@@ -761,7 +785,7 @@ document.getElementById('liveLabel').textContent=isDown?d.engine_status.replace(
 document.getElementById('liveLabel').style.color=isDown?'#ff5252':'#00e676';
 document.getElementById('srcLabel').textContent=d.gold_source?('via '+d.gold_source):'';
 document.getElementById('goldPrice').textContent=money(d.gold);
-document.getElementById('staleLine').textContent=isDown?staleText(d.gold_stale_seconds):'Live price from feed';
+document.getElementById('staleLine').textContent=d.engine_status==='CLOSED'?'Market closed - last quoted price':isDown?staleText(d.gold_stale_seconds):'Live price from feed';
 document.getElementById('dxyVal').textContent=fmt(d.dxy)+pct(d.dxy_change);
 document.getElementById('rsiVal').textContent=fmt(d.rsi);
 const wl=d.watchlist||{};
@@ -782,13 +806,13 @@ document.getElementById('clock').textContent=d.timestamp||'';
 drawGauge(isDown?0:(d.gauge_score||0));
 drawVol(d);
 document.getElementById('ntfyState').textContent=d.ntfy_configured?
-'For your price alerts, subscribe in the ntfy app to: '+d.alert_topic:'NTFY_TOPIC not set in Render';
+[d.telegram?'Telegram connected':'',d.alert_topic?'ntfy price alerts: subscribe to '+d.alert_topic:''].filter(Boolean).join(' | '):'Alerts not set up in Render';
 const fs=d.feed_status||{};
 document.getElementById('feeds').innerHTML=
 '<div class="feedrow"><span>Engine Status</span><b>'+fmt(d.engine_status)+'</b></div>'+
 '<div class="feedrow"><span>Gold Source In Use</span><b>'+fmt(d.gold_source)+'</b></div>'+
-'<div class="feedrow"><span>Gold Price Age</span><b>'+(isDown?staleText(d.gold_stale_seconds):'Live')+'</b></div>'+
-'<div class="feedrow"><span>ntfy Notifications</span><b>'+(d.ntfy_configured?'Configured':'Not set')+'</b></div>'+
+'<div class="feedrow"><span>Gold Price Age</span><b>'+(d.engine_status==='CLOSED'?'Market closed':isDown?staleText(d.gold_stale_seconds):'Live')+'</b></div>'+
+'<div class="feedrow"><span>Notifications</span><b>'+(d.ntfy_configured?'Configured':'Not set')+'</b></div>'+
 Object.entries(fs).map(([k,v])=>'<div class="feedrow"><span>'+(FEED_LABELS[k]||k)+'</span><b>'+v+'</b></div>').join('');
 const g=d.gates||{};
 const badge=st=>'<span class="badge '+(st==='PASS'?'PASS':st==='FAIL'?'FAIL':'WAITB')+'">'+st+'</span>';
@@ -810,13 +834,13 @@ def dashboard_page(): return Response(DASH_HTML, mimetype='text/html')
 def health():
     return jsonify({"status":"ok","version":"16.0","time":datetime.now(timezone.utc).isoformat(),
                     "last_gold":last_gold,"feed_status":feed_status,
-                    "ntfy_configured":bool(NTFY_TOPIC),"data_dir":DATA_DIR})
+                    "ntfy_configured":push_ready(),"telegram":USE_TG,"data_dir":DATA_DIR})
 @app.route('/api/health/feeds')
 @require_auth
 def health_feeds():
     get_gold_price(); get_dxy()
     return jsonify({"last_gold":last_gold,"last_dxy":last_dxy,"watchlist":get_watchlist(),
-                    "feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)})
+                    "feed_status":feed_status,"ntfy_configured":push_ready(),"telegram":USE_TG})
 @app.route('/api/status')
 @require_auth
 @require_subscription
@@ -825,7 +849,7 @@ def api_status(): return jsonify(get_signal())
 @require_auth
 def test_push():
     ok=send_push("TILISI TEST","Notifications are working.")
-    return jsonify({"ok":ok,"message":"Sent - check ntfy" if ok else push_error["msg"]})
+    return jsonify({"ok":ok,"message":push_error["msg"]})
 @app.route('/api/auth/register', methods=['POST'])
 def register():
     data=request.get_json() or {}; phone=normalize_phone(data.get('phone',''))
