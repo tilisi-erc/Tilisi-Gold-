@@ -6,7 +6,8 @@
 # Core confirmers: G1, G2, G8, G7 | Support: G4, G9, G10 | USOIL: watchlist only
 # PDH / PDL are reference markers on the Volume Gate bar only.
 # They are not gates and they do not affect scoring or the signal.
-import os, base64, requests, json, time, sqlite3, secrets, jwt, threading, atexit
+import os, base64, requests, json, time, sqlite3, secrets, jwt, threading, atexit, hmac, hashlib
+from zoneinfo import ZoneInfo
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from flask import Flask, jsonify, request, Response
@@ -21,8 +22,13 @@ CORS(app)
 app.config['SECRET_KEY'] = os.getenv("JWT_SECRET", secrets.token_hex(32))
 print("=== TILISI v16.0 LOADED ===")
 
-FREE_TRIAL_MODE = True
-FREE_LOGINS = 3
+FREE_TRIAL_MODE = os.getenv("FREE_TRIAL_MODE", "false").lower() == "true"
+FREE_LOGINS = 3  # legacy field, trial is now by days
+TRIAL_DAYS = 3
+C2B_SECRET = os.getenv("C2B_SECRET", "")
+ADMIN_KEY = os.getenv("ADMIN_KEY", "")
+NEWS_BLOCKS = [x.strip() for x in os.getenv("NEWS_BLOCKS", "").split(",") if x.strip()]  # "YYYY-MM-DD HH:MM" EAT
+HOLIDAYS = os.getenv("MARKET_HOLIDAYS", "01-01,12-25").split(",")
 TILL_NUMBER = int(os.getenv("TILL_NUMBER", 6899566))
 STORE_NUMBER = int(os.getenv("STORE_NUMBER", 9153470))
 SHORTCODE = STORE_NUMBER
@@ -30,9 +36,9 @@ CONSUMER_KEY = os.getenv("MPESA_CONSUMER_KEY")
 CONSUMER_SECRET = os.getenv("MPESA_CONSUMER_SECRET")
 PASSKEY = os.getenv("MPESA_PASSKEY")
 BASE_URL = os.getenv("MPESA_BASE_URL", "https://api.safaricom.co.ke")
-CALLBACK_BASE = os.getenv("CALLBACK_BASE", "https://tilisi-gold-bi.onrender.com")
+CALLBACK_BASE = os.getenv("CALLBACK_BASE") or os.getenv("CALL_BACK_BASE") or "https://tilisi-gold-bi.onrender.com"
 CALLBACK_URL = f"{CALLBACK_BASE}/api/callback"
-C2B_CONFIRMATION_URL = f"{CALLBACK_BASE}/api/c2b/confirmation"
+C2B_CONFIRMATION_URL = f"{CALLBACK_BASE}/api/c2b/confirmation?k={C2B_SECRET}"
 C2B_VALIDATION_URL = f"{CALLBACK_BASE}/api/c2b/validation"
 GOLDAPI_KEY = os.getenv("GOLDAPI_KEY", "")
 NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
@@ -75,8 +81,10 @@ _market_cache = {}
 
 def save_json(path, data):
     try:
-        with open(path, 'w') as f: json.dump(data, f)
-    except Exception: pass
+        tmp = f"{path}.{threading.get_ident()}.tmp"
+        with open(tmp, 'w') as f: json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception as e: print(f"SAVE FAIL {path} {e}")
 def save_levels(): save_json(LEVELS_FILE, {"prev_day": prev_day, "curr_day": curr_day})
 def save_state():
     with _state_lock:
@@ -105,26 +113,32 @@ def broadcast_notification(phone, amount, receipt, days):
     if len(notif_db) > 200: notif_db = notif_db[-200:]
     save_json(NOTIF_FILE, notif_db)
 
-def send_push(title, msg):
-    if not NTFY_TOPIC: return False
+push_error = {"msg": ""}
+def send_push(title, msg, topic=None):
+    if not NTFY_TOPIC: push_error["msg"] = "NTFY_TOPIC not set in Render."; return False
     try:
-        requests.post(f"https://ntfy.sh/{NTFY_TOPIC}", data=msg.encode("utf-8"),
+        r = requests.post(f"https://ntfy.sh/{topic or NTFY_TOPIC}", data=msg.encode("utf-8"),
             headers={"Title": title, "Priority": "high", "Tags": "gold", "User-Agent": UA["User-Agent"]}, timeout=8)
-        return True
-    except Exception as e: print(f"NTFY FAIL {e}"); return False
+        if r.ok: return True
+        push_error["msg"] = f"ntfy rejected it: {r.status_code} {r.text[:120]}"
+    except Exception as e: push_error["msg"] = f"ntfy unreachable: {str(e)[:120]}"
+    print(push_error["msg"]); return False
+
+def user_topic(uid):
+    return f"{NTFY_TOPIC}-{hmac.new(app.config['SECRET_KEY'].encode(), str(uid).encode(), hashlib.sha256).hexdigest()[:10]}" if NTFY_TOPIC else ""
 
 # ---------------------------------------------------------------- feeds
+def _stamp(): return (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%H:%M:%S")
 def _try(name, fn):
-    for attempt in range(2):
-        try:
-            p = fn()
-            if p and 1000 < p < 10000: feed_status[name] = f"OK {p:.2f}"; return p
-            feed_status[name] = f"BAD {p}"; return None
-        except Exception as e:
-            feed_status[name] = f"FAIL {str(e)[:80]}"; time.sleep(0.5)
+    try:
+        p = fn()
+        if p and 1000 < p < 10000: feed_status[name] = f"OK {p:.2f} @ {_stamp()}"; return p
+        feed_status[name] = f"BAD {p} @ {_stamp()}"
+    except Exception as e: feed_status[name] = f"FAIL {str(e)[:80]} @ {_stamp()}"
     return None
 def _save_gold(p, src):
-    last_gold["price"] = p; last_gold["at"] = time.time(); last_gold["source"] = src; return p
+    if p != last_gold.get("price") or not last_gold.get("changed_at"): last_gold["changed_at"] = time.time()
+    last_gold.update({"price": p, "at": time.time(), "source": src}); return p
 def get_gold_price():
     if GOLDAPI_KEY:
         p = _try("goldapi.io", lambda: float(requests.get('https://www.goldapi.io/api/XAU/USD', timeout=6, headers={"x-access-token": GOLDAPI_KEY, **UA}).json().get("price") or 0))
@@ -142,29 +156,59 @@ def get_gold_price():
         return float(d.get("gold") or 0)
     p = _try("metals.live", _ml)
     if p: return _save_gold(p, "metals.live")
-    p = _try("binance-PAXG", lambda: float(requests.get('https://api.binance.com/api/v3/ticker/price?symbol=PAXGUSDT', timeout=6, headers=UA).json().get("price") or 0))
-    if p: return _save_gold(p, "binance-PAXG*")
     return None
 
 def get_yahoo(symbol):
-    """Returns (price, change_pct_vs_prev_close), cached 60s."""
-    now = time.time()
-    hit = _market_cache.get(symbol)
-    if hit and now - hit["at"] < 60:
-        return hit["value"], hit["change_pct"]
+    """Returns (price, change_pct_vs_previous_day), cached 60s, dropped after 15 min."""
+    now = time.time(); hit = _market_cache.get(symbol)
+    if hit and now - hit["at"] < 60: return hit["value"], hit["change_pct"]
     try:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=5d"
-        d = requests.get(url, timeout=6, headers=UA).json()
-        meta = d["chart"]["result"][0]["meta"]
-        price = float(meta["regularMarketPrice"])
-        prev = float(meta.get("chartPreviousClose") or meta.get("previousClose") or price)
-        change_pct = (price - prev) / prev * 100 if prev else 0.0
-        _market_cache[symbol] = {"value": price, "change_pct": change_pct, "at": now}
-        feed_status[symbol] = f"OK {price:.2f}"
-        return price, change_pct
+        d = _chart(symbol, "1d", "5d"); meta = d["meta"]; off = meta.get("gmtoffset", 0)
+        price = float(meta["regularMarketPrice"]); today = int((meta["regularMarketTime"] + off) // 86400)
+        prev = [c for t, c in zip(d["timestamp"], d["indicators"]["quote"][0]["close"]) if c and int((t + off) // 86400) < today][-1]
+        change = (price - prev) / prev * 100
+        _market_cache[symbol] = {"value": price, "change_pct": change, "at": now}
+        feed_status[symbol] = f"OK {price:.2f} @ {_stamp()}"; return price, change
     except Exception as e:
-        feed_status[symbol] = f"FAIL {str(e)[:60]}"
-        return (hit["value"], hit["change_pct"]) if hit else (None, None)
+        feed_status[symbol] = f"FAIL {str(e)[:60]} @ {_stamp()}"
+        return (hit["value"], hit["change_pct"]) if hit and now - hit["at"] < 900 else (None, None)
+
+def _chart(symbol, interval, rng):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval={interval}&range={rng}"
+    return requests.get(url, timeout=6, headers=UA).json()["chart"]["result"][0]
+
+def market_closed():
+    n = datetime.now(ZoneInfo("America/New_York")); d, h = n.weekday(), n.hour
+    return (n.strftime("%m-%d") in HOLIDAYS or d == 5 or (d == 4 and h >= 17) or (d == 6 and h < 18) or h == 17)
+
+_flow = {"at": 0, "data": None}
+def get_flow():
+    """Pressure and previous-day position, all from COMEX gold futures (estimate, display only)."""
+    if time.time() - _flow["at"] < 60: return _flow["data"]
+    _flow.update({"at": time.time(), "data": None})
+    try:
+        d = _chart("GC%3DF", "5m", "10d"); off = d["meta"].get("gmtoffset", 0); q = d["indicators"]["quote"][0]
+        rows = [r for r in zip(d["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"]) if None not in r]
+        if time.time() - rows[-1][0] > 1800: return None
+        day = lambda t: int((t + off) // 86400)
+        last = rows[-1]; days = sorted({day(r[0]) for r in rows if day(r[0]) < day(last[0])})
+        y = [r for r in rows if day(r[0]) == days[-1]]; hi = max(r[2] for r in y); lo = min(r[3] for r in y)
+        up = sum(r[5] for r in rows[-48:] if r[4] > r[1]); dn = sum(r[5] for r in rows[-48:] if r[4] < r[1])
+        _flow["data"] = {"buy_pct": round(up / (up + dn) * 100) if up + dn else None,
+            "position": round((last[4] - lo) / (hi - lo) * 100) if hi > lo else None,
+            "zone": "Above PDH" if last[4] > hi else "Below PDL" if last[4] < lo else "Inside range"}
+    except Exception as e: feed_status["GC%3DF"] = f"FAIL {str(e)[:60]}"
+    return _flow["data"]
+
+def backfill_history(spot):
+    stale = time.time() - _state.get("last_history_at", 0) > 1800
+    if not stale and len(price_history) >= 200: return
+    try:
+        closes = [c for c in _chart("GC%3DF", "1m", "5d")["indicators"]["quote"][0]["close"] if c][-300:]
+        if len(closes) < 200: return
+        price_history.clear(); price_history.extend(c + spot - closes[-1] for c in closes)  # shift futures to spot
+        _state["last_history_at"] = time.time()
+    except Exception as e: print(f"BACKFILL FAIL {e}")
 
 def _eat_today():
     return (datetime.now(timezone.utc) + timedelta(hours=3)).strftime("%Y-%m-%d")
@@ -242,45 +286,48 @@ def _session_key(name, now_eat):
     if now_eat < start: start -= timedelta(days=1)
     return start.strftime("%Y-%m-%d")
 def update_session_ranges(price, eat_hour):
-    global asia_data, sessions_data
+    global asia_data
     now_eat = datetime.now(timezone.utc) + timedelta(hours=3)
-    active=[]
-    if 1 <= eat_hour <= 9: active.append("sydney")
-    if 3 <= eat_hour <= 11: active.append("asia")
-    if 10 <= eat_hour <= 18: active.append("london")
-    if eat_hour >= 15 or eat_hour == 0: active.append("ny")
-    if not active: active=["asia"]
-    for s in active:
-        key=_session_key(s, now_eat)
-        d=sessions_data.get(s) or {"date":"","high":None,"low":None}
-        if d["date"]!=key or d["high"] is None: d={"date":key,"high":price,"low":price}
+    hours = {"sydney": range(1,10), "asia": range(3,12), "london": range(10,19), "ny": [*range(15,24), 0]}
+    for s, hh in hours.items():
+        if eat_hour not in hh: continue
+        key=_session_key(s, now_eat); d=sessions_data.get(s) or {}
+        if d.get("date")!=key or d.get("high") is None: d={"date":key,"high":price,"low":price,"first":time.time()}
         else: d["high"]=max(d["high"],price); d["low"]=min(d["low"],price)
         sessions_data[s]=d
         if s=="asia": asia_data=d
     save_state(); return sessions_data
 def get_prev_session_range(eat_hour):
-    order=["sydney","asia","london","ny"]; cur=session_for_eat_hour(eat_hour); idx=order.index(cur)
-    for i in range(4):
-        s=order[(idx-1-i)%4]; d=sessions_data.get(s) or {}
-        if d.get("high") is not None and d.get("low") is not None: return s,d["high"],d["low"]
-    d=sessions_data.get(cur) or {}; return cur,d.get("high"),d.get("low")
+    """Most recent FINISHED session only, so the range never contains the current price."""
+    now = datetime.now(timezone.utc) + timedelta(hours=3); done = []
+    for s, (start, length) in {"sydney":(1,9), "asia":(3,9), "london":(10,9), "ny":(15,10)}.items():
+        d = sessions_data.get(s) or {}
+        if d.get("high") is None: continue
+        end = datetime.strptime(d["date"], "%Y-%m-%d").replace(tzinfo=timezone.utc, hour=start) + timedelta(hours=length)
+        # skip ranges too old or too narrow to be meaningful
+        if timedelta(0) <= now - end < timedelta(hours=80) and d["high"] - d["low"] >= 1: done.append((end, s, d))
+    if not done: return session_for_eat_hour(eat_hour), None, None
+    _, s, d = max(done, key=lambda x: x[0]); return s, d["high"], d["low"]
 
 # ---------------------------------------------------------------- engine
-def _feed_down_response(reason):
-    return {"engine_status":"FEED_DOWN","engine_note":reason,"signal":"WAIT","confidence":0,"bos_up":False,"gauge_score":0,
+def _feed_down_response(reason, status="FEED_DOWN"):
+    return {"engine_status":status,"engine_note":reason,"signal":"WAIT","confidence":0,"bos_up":False,"gauge_score":0,
         "gold":last_gold["price"],"gold_source":last_gold["source"],
         "gold_stale_seconds":int(time.time()-last_gold["at"]) if last_gold["at"] else None,
         "dxy":last_dxy["value"],"dxy_change":last_dxy.get("change_pct"),"rsi":None,"regime":"FEED_DOWN",
         "gates":{},"score_buy":0,"score_sell":0,"notify_stage":"FEED_DOWN","watchlist":{},
         "core_buy":0,"core_sell":0,"pdh":prev_day.get("high"),"pdl":prev_day.get("low"),"volume_gate":None,
         "timestamp":f"{datetime.now(timezone.utc).strftime('%H:%M:%S')} / {(datetime.now(timezone.utc).hour+3)%24}:00 EAT",
-        "ai_analyst":"FEED DOWN - Do not trade off this screen. Check MT5.","invalidation":"Feed down",
+        "ai_analyst":reason,"invalidation":"No signal",
         "bos_levels":{"high":None,"low":None,"buy_trigger":None,"sell_trigger":None},
         "feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)}
 
 def v9_bos_engine(gold_price=None, dxy_val=None):
     if gold_price is None: gold_price=get_gold_price()
+    if market_closed(): return _feed_down_response("Market closed. No signals.", "CLOSED")
     if gold_price is None: return _feed_down_response("All gold feeds failed. Showing last good price only.")
+    if time.time() - last_gold.get("changed_at", 0) > 300: return _feed_down_response("Price unchanged for 5 minutes. No signals.", "STALE")
+    backfill_history(gold_price)
     if dxy_val is None: dxy_val=get_dxy()
     dxy_change = last_dxy.get("change_pct")
     # Append to history at most once per minute, so EMA/RSI are not tick noise.
@@ -291,7 +338,7 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
     today=_eat_today()
     if gold_day_open.get("date")!=today or not gold_day_open.get("price"):
         gold_day_open.update({"date":today,"price":gold_price})
-    gold_change_pct=(gold_price-gold_day_open["price"])/gold_day_open["price"]*100
+    gold_change_pct=get_yahoo("GC%3DF")[1]
     save_state()
     eat_hour=(datetime.now(timezone.utc).hour+3)%24
     update_session_ranges(gold_price, eat_hour)
@@ -339,9 +386,16 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
     else: g4b,g4s,liq="WAIT","WAIT",f"Mid PDH {pdh:.0f} PDL {pdl:.0f}"
     gates['G4_LIQ']={"buy_status":g4b,"sell_status":g4s,"weight":0.10,"note":liq}
     # G5 NEWS - permission only, blocking
-    is_news=eat_hour in [15,16]; g5="FAIL" if is_news else "PASS"
+    now_eat=(datetime.now(timezone.utc)+timedelta(hours=3)).replace(tzinfo=None)
+    is_news=eat_hour in [15,16]
+    if NEWS_BLOCKS:
+        is_news=False
+        for x in NEWS_BLOCKS:
+            try: is_news=is_news or abs((now_eat-datetime.strptime(x,"%Y-%m-%d %H:%M")).total_seconds())<=1800
+            except ValueError: print(f"BAD NEWS_BLOCKS entry {x}")
+    g5="FAIL" if is_news else "PASS"
     gates['G5_NEWS']={"buy_status":g5,"sell_status":g5,"weight":0,"blocking":True,
-                      "note":"RED NEWS 15-16 EAT" if is_news else "No news block"}
+                      "note":"RED NEWS BLOCK" if is_news else "No news block"}
     # G6 SR - reference only, does not score
     if pdh is not None and abs(gold_price-pdh)<5: g6b,g6s,sr="FAIL","PASS",f"Res PDH {pdh:.0f}"
     elif pdl is not None and abs(gold_price-pdl)<5: g6b,g6s,sr="PASS","FAIL",f"Sup PDL {pdl:.0f}"
@@ -353,7 +407,7 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
     elif rsi>75: g7b,g7s,rsi_note="FAIL","WAIT",f"RSI {rsi:.0f} overbought"
     elif rsi<25: g7b,g7s,rsi_note="WAIT","FAIL",f"RSI {rsi:.0f} oversold"
     elif rsi>=55: g7b,g7s,rsi_note="PASS","FAIL",f"RSI {rsi:.0f}"
-    elif rsi<=45: g7b,g7s,rsi_note="FAIL","PASS",f"RSSI {rsi:.0f}"
+    elif rsi<=45: g7b,g7s,rsi_note="FAIL","PASS",f"RSI {rsi:.0f}"
     else: g7b,g7s,rsi_note="WAIT","WAIT",f"RSI {rsi:.0f}"
     gates['G7_RSI']={"buy_status":g7b,"sell_status":g7s,"weight":0.15,"note":rsi_note}
     wl=get_watchlist()
@@ -366,7 +420,7 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
     gates['G8_YIELD']={"buy_status":g8b,"sell_status":g8s,"weight":0.15,"note":g8n}
     # G9 SILVER - support. Silver leading gold confirms direction.
     sil_chg=wl["silver_change"]
-    if sil_chg is None: g9b,g9s,g9n="WAIT","WAIT","Silver feed down"
+    if sil_chg is None or gold_change_pct is None: g9b,g9s,g9n="WAIT","WAIT","Silver feed down"
     elif sil_chg>0 and sil_chg>gold_change_pct:
         g9b,g9s,g9n="PASS","FAIL",f"Silver {sil_chg:+.2f}% vs Gold {gold_change_pct:+.2f}%"
     elif sil_chg<0 and sil_chg<gold_change_pct:
@@ -403,7 +457,7 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
     base={"bos_levels":{"high":round(range_high,2),"low":round(range_low,2),
             "buy_trigger":round(bos_buy_level,2),"sell_trigger":round(bos_sell_level,2)},
         "gauge_score":gauge_score,"gold":round(gold_price,2),"gold_source":last_gold["source"],
-        "gold_change":round(gold_change_pct,2),
+        "gold_change":round(gold_change_pct,2) if gold_change_pct is not None else None,
         "pdh":round(pdh,2) if pdh else None,"pdl":round(pdl,2) if pdl else None,
         "volume_gate":round(volume_gate,2) if volume_gate else None,
         "dxy":round(dxy_val,2) if dxy_val else None,
@@ -415,9 +469,12 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
         "invalidation":f"BUY invalid <{bos_sell_level:.0f} | SELL invalid >{bos_buy_level:.0f}",
         "feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC),"session":sess_name}
     if is_news:
-        return {**base,"engine_status":"BLOCKED","engine_note":"Red news block 15-16 EAT","signal":"WAIT",
+        return {**base,"engine_status":"BLOCKED","engine_note":"Red news block","signal":"WAIT",
                 "confidence":0,"bos_up":bool(bos_type),"regime":"BLOCKED","notify_stage":"BLOCKED_NEWS",
                 "ai_analyst":"News block active"}
+    if ema200 is None or rsi is None or dxy_val is None or yld is None:
+        return {**base,"engine_status":"WARMING_UP","engine_note":"Waiting for required data","signal":"WAIT","confidence":0,"gauge_score":0,
+                "bos_up":False,"regime":"SCANNING","notify_stage":"SCANNING","ai_analyst":"Warming up"}
     if not bos_type:
         dist_buy=bos_buy_level-gold_price; dist_sell=gold_price-bos_sell_level
         if gauge_score<=-20:
@@ -448,30 +505,36 @@ def v9_bos_engine(gold_price=None, dxy_val=None):
             "notify_stage":stage,
             "ai_analyst":f"ENGINE {bos_type} Bull {conf_buy}% Bear {conf_sell}% Core BUY {core_buy}/4 SELL {core_sell}/4"}
 
+_engine_lock = threading.Lock(); _engine_cache = {"at": 0, "data": None}
+def get_signal():
+    with _engine_lock:
+        if time.time() - _engine_cache["at"] >= 10:
+            data = v9_bos_engine()
+            data["flow"] = None if data["engine_status"] in ("FEED_DOWN","CLOSED","STALE") else get_flow()
+            data["volume_gate"] = None
+            _engine_cache.update({"at": time.time(), "data": data})
+        return dict(_engine_cache["data"])
+
 def alert_loop():
-    sent=set()
     while True:
         try:
             time.sleep(30)
-            if not NTFY_TOPIC: continue
-            price=get_gold_price()
-            if price:
-                for a in list(price_alerts):
-                    k=f"{a.get('user_id')}-{a.get('price')}"
-                    if abs(price-float(a.get('price',0)))<2 and k not in sent:
-                        send_push("TILISI ALERT", f"XAUUSD hit ${price:.2f} | Alert ${float(a.get('price',0)):.2f} | Check MT5 now."); sent.add(k)
-                data=v9_bos_engine(gold_price=price)
-                if data.get("signal") in ("BUY","SELL") and data.get("notify_stage")=="CONFIRMED":
-                    k=f"{data['signal']}-{data['bos_levels']['buy_trigger']}-{data['bos_levels']['sell_trigger']}"
-                    if k!=_last_bos_key["key"]:
-                        send_push(f"TILISI {data['signal']}", f"{data['signal']} CONFIRMED at ${price:.2f}\nBUY > {data['bos_levels']['buy_trigger']} | SELL < {data['bos_levels']['sell_trigger']}\nTap to open MT5.")
-                        _last_bos_key["key"]=k
+            data=get_signal()  # runs even without ntfy, so history keeps building
+            if data["engine_status"] in ("FEED_DOWN","CLOSED","STALE") or not NTFY_TOPIC: continue
+            price=data["gold"]
+            for a in list(price_alerts):
+                if abs(price-float(a.get('price',0)))<2 and send_push("TILISI ALERT", f"XAUUSD hit ${price:.2f}. Check MT5.", user_topic(a.get('user_id'))):
+                    price_alerts.remove(a); save_json(PRICE_ALERTS_FILE,price_alerts)
+            if data.get("signal") in ("BUY","SELL") and data.get("notify_stage")=="CONFIRMED":
+                k=f"{data['signal']}-{data['bos_levels']['buy_trigger']}-{data['bos_levels']['sell_trigger']}"
+                if k!=_last_bos_key["key"] and send_push(f"TILISI {data['signal']}", f"{data['signal']} CONFIRMED at ${price:.2f}"):
+                    _last_bos_key["key"]=k
         except Exception as e: print(f"ALERT LOOP {e}")
 threading.Thread(target=alert_loop, daemon=True).start()
 
 # ---------------------------------------------------------------- auth / payments
 def create_token(user_id):
-    return jwt.encode({"user_id":user_id,"exp":datetime.now(timezone.utc)+timedelta(days=7)},
+    return jwt.encode({"user_id":user_id,"exp":datetime.now(timezone.utc)+timedelta(days=30)},
                       app.config['SECRET_KEY'],algorithm="HS256")
 def require_auth(f):
     @wraps(f)
@@ -484,21 +547,26 @@ def require_auth(f):
         except Exception: return jsonify({"error":"Invalid token"}),401
         return f(*args,**kwargs)
     return decorated
+def has_access(user):
+    if FREE_TRIAL_MODE: return True
+    try:
+        if datetime.now() < datetime.fromisoformat(user['created_at']) + timedelta(days=TRIAL_DAYS): return True
+        return datetime.fromisoformat(user['subscription_until']) > datetime.now()
+    except (TypeError, ValueError): return False
+
 def require_subscription(f):
     @wraps(f)
     def decorated(*args,**kwargs):
-        if FREE_TRIAL_MODE: return f(*args,**kwargs)
         conn=get_db(); user=conn.execute("SELECT * FROM users WHERE id=?",(request.user_id,)).fetchone(); conn.close()
-        if not user: return jsonify({"error":"No user"}),401
-        if (user['login_count'] or 0)<=FREE_LOGINS: return f(*args,**kwargs)
-        if not user['subscription_until']:
-            return jsonify({"error":"No subscription","need_pay":True,"login_count":user['login_count']}),402
-        try:
-            if datetime.fromisoformat(user['subscription_until'])<datetime.now():
-                return jsonify({"error":"Expired","need_pay":True,"login_count":user['login_count']}),402
-        except Exception: return jsonify({"error":"No sub","need_pay":True}),402
+        if not user: return jsonify({"error":"Please log in again"}),401
+        if not has_access(user): return jsonify({"error":"Trial ended","need_pay":True,"till":TILL_NUMBER}),402
         return f(*args,**kwargs)
     return decorated
+
+_attempts = {}
+def limited(key, limit=8, window=900):
+    now=time.time(); hits=[t for t in _attempts.get(key,[]) if now-t<window]
+    _attempts[key]=hits+[now]; return len(hits)>=limit
 def get_access_token():
     if not CONSUMER_KEY or not CONSUMER_SECRET: raise Exception("MPESA keys missing")
     b64=base64.b64encode(f"{CONSUMER_KEY}:{CONSUMER_SECRET}".encode()).decode()
@@ -520,8 +588,9 @@ button{width:100%;padding:13px;border:0;border-radius:14px;font-weight:900;curso
 <input id="phone" placeholder="Phone 07..."><input id="pass" type="password" placeholder="Password">
 <button onclick="go('login')" style="background:#ffd700;color:#000">LOGIN</button>
 <button onclick="go('register')" style="background:rgba(255,255,255,.12);color:#fff">REGISTER</button>
-<div class="small" id="msg"></div><div class="small">Free trial active</div></div>
-<script>async function go(m){const phone=document.getElementById('phone').value;
+<div class="small" id="msg"></div><div class="small">3-day free trial</div></div>
+<script>if(localStorage.getItem('tilisi_token'))location.href='/dashboard';
+async function go(m){const phone=document.getElementById('phone').value;
 const password=document.getElementById('pass').value;
 const r=await fetch('/api/auth/'+m,{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({phone,password})});const d=await r.json();
@@ -589,10 +658,10 @@ button{padding:12px;border:0;border-radius:14px;font-weight:900;cursor:pointer}
 <button class="btn-wait" onclick="openMT5('WAIT')">WAIT - MT5</button>
 <button class="btn-sell" onclick="openMT5('SELL')">SELL - MT5</button>
 </div></div>
-<div class="card"><b>VOLUME GATE</b>
-<div class="volbar" id="volBar"></div>
-<div class="small">Red: sell pressure. Grey: neutral. Blue: buy pressure.
-PDL and PDH are reference markers only and do not determine the signal.</div></div>
+<div class="card"><b>BUYER / SELLER PRESSURE</b><div id="pressure" style="margin:8px 0">Unavailable</div>
+<div class="volbar" id="volBar"></div><div class="small">Estimate from gold futures volume. Not part of the signal.</div>
+<div class="small" style="margin-top:12px">YESTERDAY'S RANGE</div><div class="volbar" id="rangeBar" style="background:#222a3a"></div>
+<div class="row" style="justify-content:space-between"><b>PDL</b><span id="zone">-</span><b>PDH</b></div></div>
 <div class="card"><b>BOS LEVELS</b><div class="row" style="margin-top:8px">
 <div><div class="muted">BUY ABOVE</div><b class="buy" id="bosBuy">-</b></div>
 <div><div class="muted">SELL BELOW</div><b class="sell" id="bosSell">-</b></div>
@@ -658,7 +727,7 @@ setTimeout(()=>{window.location.href=isIOS?'https://apps.apple.com/app/metatrade
 'https://play.google.com/store/apps/details?id=net.metaquotes.metatrader5';},1500);}
 async function testPush(){const r=await fetch('/api/test-push',{method:'POST',headers:{Authorization:'Bearer '+token}});
 const d=await r.json();alert(d.message||'Sent');}
-async function setAlert(){const p=lastData.gold;if(!p){alert('No live price yet');return;}
+async function setAlert(){const p=lastData.gold;if(!p||['FEED_DOWN','CLOSED','STALE'].includes(lastData.engine_status)){alert('No live price yet');return;}
 const r=await fetch('/api/alerts',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
 body:JSON.stringify({price:p})});const d=await r.json();alert(d.ok?'Alert set at $'+p:'Failed');}
 function drawGauge(score){
@@ -674,25 +743,21 @@ document.getElementById('gaugeBox').innerHTML=
 '<circle cx="130" cy="130" r="10" fill="#ffd700"/><circle cx="130" cy="130" r="4" fill="#05070f"/></g></svg>';
 document.getElementById('gaugeVal').textContent='Score '+s+(s<=-20?' - SELL BIAS':s>=20?' - BUY BIAS':' - WAIT');}
 function drawVol(d){
-const bar=document.getElementById('volBar');
-const vals=[d.pdl,d.volume_gate,d.pdh,d.gold].filter(v=>v!==null&&v!==undefined);
-if(vals.length<2||!d.gold){bar.innerHTML='';return;}
-let lo=Math.min(...vals),hi=Math.max(...vals);
-const pad=(hi-lo)*0.08||5;lo-=pad;hi+=pad;
-const pos=v=>Math.max(2,Math.min(98,(v-lo)/(hi-lo)*100));
-let h='';
-if(d.pdl)h+='<div class="marker" style="left:'+pos(d.pdl)+'%"><span>PDL '+Number(d.pdl).toFixed(2)+'</span></div>';
-if(d.volume_gate)h+='<div class="marker" style="left:'+pos(d.volume_gate)+'%"><span>VOL '+Number(d.volume_gate).toFixed(2)+'</span></div>';
-if(d.pdh)h+='<div class="marker" style="left:'+pos(d.pdh)+'%"><span>PDH '+Number(d.pdh).toFixed(2)+'</span></div>';
-h+='<div class="needle" style="left:'+pos(d.gold)+'%"></div>';
-bar.innerHTML=h;}
+const f=d.flow||{},has=v=>v!==null&&v!==undefined,mark=v=>'<div class="needle" style="left:'+Math.max(2,Math.min(98,v))+'%"></div>';
+document.getElementById('pressure').textContent=has(f.buy_pct)?'Buyers '+f.buy_pct+'% / Sellers '+(100-f.buy_pct)+'%':'Unavailable';
+document.getElementById('volBar').innerHTML=has(f.buy_pct)?mark(f.buy_pct):'';
+document.getElementById('rangeBar').innerHTML=has(f.position)?mark(f.position):'';
+document.getElementById('zone').textContent=has(f.position)?f.zone+' ('+f.position+'%)':'Unavailable';}
 async function refresh(){try{
 const res=await fetch('/api/dashboard',{headers:{Authorization:'Bearer '+token}});
 if(res.status===401){logout();return;}
-const d=await res.json();lastData=d;const isDown=d.engine_status==='FEED_DOWN';
+const d=await res.json();const ban=document.getElementById('feedBanner');
+if(res.status===402){ban.textContent='Trial ended. Pay to Till '+d.till+', then refresh.';ban.classList.add('show');return;}
+lastData=d;const isDown=['FEED_DOWN','CLOSED','STALE'].includes(d.engine_status);
+if(isDown)ban.textContent=d.engine_status.replace('_',' ')+' - '+d.engine_note;
 document.getElementById('feedBanner').classList.toggle('show',isDown);
 document.getElementById('priceCard').classList.toggle('feeddown',isDown);
-document.getElementById('liveLabel').textContent=isDown?'NOT LIVE':'LIVE';
+document.getElementById('liveLabel').textContent=isDown?d.engine_status.replace('_',' '):'LIVE';
 document.getElementById('liveLabel').style.color=isDown?'#ff5252':'#00e676';
 document.getElementById('srcLabel').textContent=d.gold_source?('via '+d.gold_source):'';
 document.getElementById('goldPrice').textContent=money(d.gold);
@@ -717,15 +782,12 @@ document.getElementById('clock').textContent=d.timestamp||'';
 drawGauge(isDown?0:(d.gauge_score||0));
 drawVol(d);
 document.getElementById('ntfyState').textContent=d.ntfy_configured?
-'ntfy configured - confirmed BOS alerts will fire':'NTFY_TOPIC not set in Render';
+'For your price alerts, subscribe in the ntfy app to: '+d.alert_topic:'NTFY_TOPIC not set in Render';
 const fs=d.feed_status||{};
 document.getElementById('feeds').innerHTML=
 '<div class="feedrow"><span>Engine Status</span><b>'+fmt(d.engine_status)+'</b></div>'+
 '<div class="feedrow"><span>Gold Source In Use</span><b>'+fmt(d.gold_source)+'</b></div>'+
 '<div class="feedrow"><span>Gold Price Age</span><b>'+(isDown?staleText(d.gold_stale_seconds):'Live')+'</b></div>'+
-'<div class="feedrow"><span>Previous Day High (PDH)</span><b>'+fmt(d.pdh)+'</b></div>'+
-'<div class="feedrow"><span>Previous Day Low (PDL)</span><b>'+fmt(d.pdl)+'</b></div>'+
-'<div class="feedrow"><span>Volume Gate Level</span><b>'+fmt(d.volume_gate)+'</b></div>'+
 '<div class="feedrow"><span>ntfy Notifications</span><b>'+(d.ntfy_configured?'Configured':'Not set')+'</b></div>'+
 Object.entries(fs).map(([k,v])=>'<div class="feedrow"><span>'+(FEED_LABELS[k]||k)+'</span><b>'+v+'</b></div>').join('');
 const g=d.gates||{};
@@ -750,24 +812,33 @@ def health():
                     "last_gold":last_gold,"feed_status":feed_status,
                     "ntfy_configured":bool(NTFY_TOPIC),"data_dir":DATA_DIR})
 @app.route('/api/health/feeds')
+@require_auth
 def health_feeds():
     get_gold_price(); get_dxy()
     return jsonify({"last_gold":last_gold,"last_dxy":last_dxy,"watchlist":get_watchlist(),
                     "feed_status":feed_status,"ntfy_configured":bool(NTFY_TOPIC)})
 @app.route('/api/status')
-def api_status(): return jsonify(v9_bos_engine())
+@require_auth
+@require_subscription
+def api_status(): return jsonify(get_signal())
 @app.route('/api/test-push', methods=['POST'])
 @require_auth
 def test_push():
     ok=send_push("TILISI TEST","Notifications are working.")
-    return jsonify({"ok":ok,"message":"Sent - check ntfy" if ok else "NTFY_TOPIC not set in Render."})
+    return jsonify({"ok":ok,"message":"Sent - check ntfy" if ok else push_error["msg"]})
 @app.route('/api/auth/register', methods=['POST'])
 def register():
     data=request.get_json() or {}; phone=normalize_phone(data.get('phone',''))
     password=data.get('password'); email=data.get('email','')
     if not phone or not password: return jsonify({"error":"phone and password required"}),400
+    if len(password)<6: return jsonify({"error":"Password needs 6+ characters"}),400
+    if limited("reg:"+phone): return jsonify({"error":"Too many attempts, try later"}),429
     conn=get_db()
     try:
+        paid=conn.execute("SELECT id FROM users WHERE phone=? AND password='!'",(phone,)).fetchone()
+        if paid:  # account created by a payment, set its password
+            conn.execute("UPDATE users SET password=? WHERE id=?",(generate_password_hash(password),paid['id'])); conn.commit()
+            return jsonify({"token":create_token(paid['id']),"phone":phone})
         conn.execute("INSERT INTO users (phone,email,password,created_at,login_count) VALUES (?,?,?,?,?)",
                      (phone,email,generate_password_hash(password),datetime.now().isoformat(),1)); conn.commit()
         user=conn.execute("SELECT id FROM users WHERE phone=?",(phone,)).fetchone()
@@ -778,25 +849,17 @@ def register():
 @app.route('/api/auth/login', methods=['POST'])
 def login():
     data=request.get_json() or {}; raw=normalize_phone(data.get('phone','')); conn=get_db()
+    if limited("login:"+raw): conn.close(); return jsonify({"error":"Too many attempts, try later"}),429
     user=conn.execute("SELECT * FROM users WHERE phone=?",(raw,)).fetchone()
-    if not user or not check_password_hash(user['password'], data.get('password','')):
+    if not user or not user['password']=='!' or not check_password_hash(user['password'], data.get('password','')):
         conn.close(); return jsonify({"error":"Invalid phone or password"}),401
     new_count=(user['login_count'] or 0)+1
     conn.execute("UPDATE users SET login_count=? WHERE id=?",(new_count,user['id'])); conn.commit()
     user=conn.execute("SELECT * FROM users WHERE phone=?",(raw,)).fetchone(); conn.close()
-    active=False
-    if user['subscription_until']:
-        try: active=datetime.fromisoformat(user['subscription_until'])>datetime.now()
-        except Exception: pass
-    if not active and not FREE_TRIAL_MODE and new_count>FREE_LOGINS:
-        return jsonify({"token":create_token(user['id']),"phone":user['phone'],"subscription_active":False,
-                        "need_payment":True,"login_count":new_count,"free_logins":FREE_LOGINS,
-                        "free_mode":FREE_TRIAL_MODE}),402
-    return jsonify({"token":create_token(user['id']),"phone":user['phone'],
-                    "subscription_active":active or FREE_TRIAL_MODE,
-                    "subscription_until":user['subscription_until'],"need_payment":False,
-                    "login_count":new_count,"free_logins":FREE_LOGINS,"free_mode":FREE_TRIAL_MODE})
+    return jsonify({"token":create_token(user['id']),"phone":user['phone'],"subscription_active":has_access(user),
+                    "subscription_until":user['subscription_until'],"login_count":new_count,"free_mode":FREE_TRIAL_MODE})
 @app.route('/api/pay/stk', methods=['POST'])
+@require_auth
 def stk_push():
     data=request.get_json() or {}; phone=normalize_phone(data.get('phone',''))
     try: amount=int(data.get('amount',799))
@@ -822,22 +885,24 @@ def alerts():
         except Exception: return jsonify({"error":"Invalid price"}),400
         price_alerts.append({"user_id":request.user_id,"price":price,"created":datetime.now().isoformat()})
         save_json(PRICE_ALERTS_FILE,price_alerts)
-        return jsonify({"ok":True,"alerts":price_alerts[-5:]})
+        return jsonify({"ok":True,"alerts":[a for a in price_alerts if a["user_id"]==request.user_id][-5:]})
     return jsonify({"alerts":[a for a in price_alerts if a['user_id']==request.user_id]})
 @app.route('/api/c2b/register', methods=['GET','POST'])
 def c2b_register():
+    if not ADMIN_KEY or not C2B_SECRET or not hmac.compare_digest(request.args.get('key','').encode(),ADMIN_KEY.encode()): return jsonify({"error":"Forbidden"}),403
     try:
         token=get_access_token()
         payload={"ShortCode":STORE_NUMBER,"ResponseType":"Completed",
                  "ConfirmationURL":C2B_CONFIRMATION_URL,"ValidationURL":C2B_VALIDATION_URL}
         r=requests.post(f"{BASE_URL}/mpesa/c2b/v1/registerurl",json=payload,
                         headers={"Authorization":f"Bearer {token}",**UA},timeout=20)
-        return jsonify({"sent":payload,"daraja":r.json(),"status":r.status_code})
+        return jsonify({"daraja":r.json(),"status":r.status_code})
     except Exception as e: return jsonify({"error":str(e)}),500
 @app.route('/api/c2b/validation', methods=['POST'])
 def c2b_validation(): return jsonify({"ResultCode":0,"ResultDesc":"Accepted"})
 @app.route('/api/c2b/confirmation', methods=['POST'])
 def c2b_confirmation():
+    if not C2B_SECRET or not hmac.compare_digest(request.args.get('k','').encode(),C2B_SECRET.encode()): return jsonify({"ResultCode":1,"ResultDesc":"Rejected"}),403
     data=request.get_json() or {}
     try:
         trans_id=data.get('TransID'); trans_amount=data.get('TransAmount'); phone=data.get('MSISDN')
@@ -848,7 +913,7 @@ def c2b_confirmation():
         user=conn.execute("SELECT * FROM users WHERE phone=?",(phone,)).fetchone()
         if not user:
             conn.execute("INSERT INTO users (phone,password,created_at,login_count) VALUES (?,?,?,?)",
-                         (phone,generate_password_hash(phone[-4:]),datetime.now().isoformat(),0)); conn.commit()
+                         (phone,'!',datetime.now().isoformat(),0)); conn.commit()
             user=conn.execute("SELECT * FROM users WHERE phone=?",(phone,)).fetchone()
         days=30 if amount>=1500 else 7 if amount>=100 else 1
         until=datetime.now()+timedelta(days=days)
@@ -877,7 +942,7 @@ def latest_notification():
         try: active=datetime.fromisoformat(user['subscription_until'])>datetime.now()
         except Exception: pass
     return jsonify({"active":active,"until":user['subscription_until'],"phone":phone,
-                    "latest_notification":notif_db[-1] if notif_db else None,
+                    "latest_notification":next((n for n in reversed(notif_db) if n.get("phone")==phone),None),
                     "login_count":user['login_count'],"free_logins":FREE_LOGINS})
 @app.route('/api/my-subscription', methods=['GET'])
 @require_auth
@@ -886,16 +951,13 @@ def my_sub():
     if not user: return jsonify({"active":False}),404
     lc=user['login_count'] or 0
     if FREE_TRIAL_MODE: return jsonify({"active":True,"free_mode":True,"login_count":lc,"free_logins":FREE_LOGINS})
-    active=lc<=FREE_LOGINS
-    if not active and user['subscription_until']:
-        try: active=datetime.fromisoformat(user['subscription_until'])>datetime.now()
-        except Exception: pass
+    active=has_access(user)
     return jsonify({"active":active,"until":user['subscription_until'],"phone":user['phone'],
                     "login_count":lc,"free_logins":FREE_LOGINS})
 @app.route('/api/dashboard', methods=['GET'])
 @require_auth
 @require_subscription
-def dashboard(): return jsonify(v9_bos_engine())
+def dashboard(): return jsonify({**get_signal(),"alert_topic":user_topic(request.user_id)})
 @app.route('/api/callback', methods=['POST'])
 def callback():
     print(f"STK CALLBACK: {request.get_data()}")
